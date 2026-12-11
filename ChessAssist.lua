@@ -1,6 +1,6 @@
--- ChessAssist Final — تحليل وضعيات الشطرنج مع اكتشاف طاولة مرتبط بالمقعد ومحول فيزيائي احتياطي.
+-- ChessAssist Final — تحليل وضعيات الشطرنج عبر Lichess Cloud وChessVox وchess-api وstockfish.online ومحرك محلي احتياطي.
 -- لا يحرك القطع تلقائياً. يدعم المسح التلقائي بعد تغير الوضعية مع التحقق من قانونية النقلة.
--- موجه لبيئة Roblox/Luau على iPhone/Delta؛ يلزم اختباره داخل التجربة المستهدفة.
+-- متوافق مع Roblox و Delta Executor على iPhone (شاشة لمس فقط).
 
 local Players = game:GetService("Players")
 local HttpService = game:GetService("HttpService")
@@ -34,8 +34,7 @@ env.__CAHistory = env.__CAHistory or {}
 local historyStore = env.__CAHistory
 env.__CALocalSearchBusy = env.__CALocalSearchBusy or false
 
-local VERSION_TAG = "ChessAssist Final Piece Recognition v3 (S1-S64 verified square-index calibration)"
-local uiBoard = {cacheAt = 0, cache = {}, report = "UI board mode has not scanned yet", arrowGui = nil}
+local VERSION_TAG = "ChessAssist Final"
 local OPP = {White = "Black", Black = "White"}
 
 -- سجل تشخيصي: يلتقط الأخطاء دون ابتلاعها بصمت ويمنع تكرار رسائل الخطأ المتطابقة
@@ -127,16 +126,8 @@ local OPENING_BOOK = {
 -- أدوات Roblox
 ----------------------------------------------------------------------
 local function getPieceType(name)
-	local lower = string.lower(tostring(name or ""))
-	local code = lower:match("^([wb])([pnbrqk])$")
-	if code then
-		local byLetter = {p = "Pawn", n = "Knight", b = "Bishop", r = "Rook", q = "Queen", k = "King"}
-		return byLetter[lower:sub(2, 2)]
-	end
-	local prefixed = lower:match("^[wb](%a+)$")
-	local searchName = prefixed or lower
 	for _, k in ipairs(PIECE_TYPES) do
-		if string.find(searchName, string.lower(k), 1, true) then return k end
+		if string.find(name, k, 1, true) then return k end
 	end
 	return nil
 end
@@ -145,15 +136,7 @@ local function getPartPos(obj)
 	if not obj then return nil end
 	if obj:IsA("BasePart") then return obj.Position end
 	if obj:IsA("Model") then
-		local ok, pos = pcall(function()
-			return obj.PrimaryPart and obj.PrimaryPart.Position or obj:GetPivot().Position
-		end)
-		if ok then return pos end
-	elseif obj:IsA("Folder") then
-		for _, child in ipairs(obj:GetChildren()) do
-			local pos = getPartPos(child)
-			if pos then return pos end
-		end
+		return obj.PrimaryPart and obj.PrimaryPart.Position or obj:GetPivot().Position
 	end
 	return nil
 end
@@ -176,1696 +159,61 @@ local function isPieceDead(obj)
 	return false
 end
 
--- اكتشاف متعدد للهياكل: لا نفترض وجود Workspace.ChessSystem حصراً.
--- ندعم الجذر القديم، وأسماء شائعة أخرى، والطاولات المعلّمة Tags.
-local function normInstanceName(value)
-	return string.lower(tostring(value or "")):gsub("[^%w]", "")
-end
-
-local WHITE_FOLDER_NAMES = {
-	white = true, whitepieces = true, whitepiece = true, whiteside = true,
-	whiteteam = true, light = true, lightpieces = true, playerwhite = true,
-	whiteplayer = true, pieceswhite = true, whitechesspieces = true,
-}
-local BLACK_FOLDER_NAMES = {
-	black = true, blackpieces = true, blackpiece = true, blackside = true,
-	blackteam = true, dark = true, darkpieces = true, playerblack = true,
-	blackplayer = true, piecesblack = true, blackchesspieces = true,
-}
-local BOARD_FOLDER_NAMES = {
-	board = true, chessboard = true, boardtiles = true, tiles = true,
-	squares = true, cells = true, spaces = true, grid = true, gridtiles = true,
-	playingboard = true, gameboard = true,
-}
-
-local function isContainer(inst)
-	return inst and (inst:IsA("Model") or inst:IsA("Folder"))
-end
-
-local function findDirectAlias(root, aliases)
-	if not root then return nil end
-	for _, child in ipairs(root:GetChildren()) do
-		if aliases[normInstanceName(child.Name)] then return child end
-	end
-	return nil
-end
-
--- يختار أقرب جذر مُسمّى للشطرنج يحتوي مقعد اللاعب. لا يعتبر المقعد نفسه رقعة.
-local function findSeatChessRoot(seat)
-	if not seat then return nil end
-	local cur = seat.Parent
-	local fallbackRoot = nil
-	for depth = 1, 10 do
-		if not cur or cur == workspace then break end
-		if isContainer(cur) then
-			local n = normInstanceName(cur.Name)
-			local explicit = string.find(n, "chess", 1, true)
-				or string.find(n, "tableset", 1, true)
-				or string.find(n, "chessset", 1, true)
-			local attr = false
-			pcall(function()
-				attr = cur:GetAttribute("IsChessTable") == true
-					or cur:GetAttribute("ChessTable") == true
-			end)
-			if explicit or attr then return cur end
-			-- للأنظمة التي تسمي الطاولة اسماً عاماً: احتفظ بأقرب حاوية ليست مجرد موديل كرسي.
-			local isSeatContainer = string.find(n, "chair", 1, true) or string.find(n, "seat", 1, true)
-			if not isSeatContainer and not fallbackRoot then fallbackRoot = cur end
-		end
-		cur = cur.Parent
-	end
-	return fallbackRoot
-end
-
-local function resolveTableAdapter(searchRoot)
-	if not isContainer(searchRoot) then return nil end
-	local nodes = {searchRoot}
-	local depths = {[searchRoot] = 0}
-	local head = 1
-	while head <= #nodes do
-		local node = nodes[head]
-		head += 1
-		local depth = depths[node] or 0
-		local whiteFolder = findDirectAlias(node, WHITE_FOLDER_NAMES)
-		local blackFolder = findDirectAlias(node, BLACK_FOLDER_NAMES)
-		local boardFolder = findDirectAlias(node, BOARD_FOLDER_NAMES)
-		if whiteFolder and blackFolder and boardFolder then
-			return {
-				searchRoot = searchRoot,
-				chessFolder = node,
-				boardFolder = boardFolder,
-				whiteFolder = whiteFolder,
-				blackFolder = blackFolder,
-			}
-		end
-		if depth < 6 then
-			for _, child in ipairs(node:GetChildren()) do
-				if isContainer(child) then
-					depths[child] = depth + 1
-					nodes[#nodes + 1] = child
-				end
-			end
-		end
-	end
-	return nil
-end
-
-local function tableStableKey(tbl)
-	if not tbl then return "unknown-table" end
-	local ok, full = pcall(function() return tbl:GetFullName() end)
-	if ok and type(full) == "string" then return full end
-	return tostring(tbl.Name)
-end
-
-local discoveryCache = {at = 0, list = {}}
-local tableAdapterCache = setmetatable({}, {__mode = "k"})
-local lastDiscoveryReport = "لم يبدأ اكتشاف الطاولات بعد."
-local lastPhysicalDiscoveryReport = "لم يبدأ فحص الطاولة ثلاثية الأبعاد بعد."
-local lastTableScanReason = ""
-local DISCOVERY_CACHE_SECONDS = 5.0
-local MAX_TABLE_DISTANCE = 180
-
-local function buildChessTableList()
+local function listChessTables()
+	local chessSystem = workspace:FindFirstChild("ChessSystem")
+	if not chessSystem then return {} end
 	local char = player.Character
-	local rootPart = char and char:FindFirstChild("HumanoidRootPart")
+	local root = char and char:FindFirstChild("HumanoidRootPart")
 	local hum = char and char:FindFirstChildWhichIsA("Humanoid")
 	local seat = hum and hum.SeatPart
-	local seatSource = seat and "Humanoid.SeatPart" or "SeatPart=nil"
-	-- دعم أنظمة الجلوس المخصصة التي لا تضبط Humanoid.SeatPart:
-	-- لا نستخدم مقعداً قريباً إلا إذا كانت Humanoid.Sit=true وكان المقعد داخل جذر شطرنج معروف.
-	if not seat and hum and hum.Sit == true and rootPart then
-		local okNearby, nearbyParts = pcall(function()
-			local params = OverlapParams.new()
-			params.FilterType = Enum.RaycastFilterType.Exclude
-			params.FilterDescendantsInstances = {char}
-			params.MaxParts = 80
-			return workspace:GetPartBoundsInRadius(rootPart.Position, 10, params)
-		end)
-		if okNearby and type(nearbyParts) == "table" then
-			local bestSeat, bestDistance = nil, math.huge
-			for _, part in ipairs(nearbyParts) do
-				if part:IsA("BasePart") then
-					local n = normInstanceName(part.Name)
-					if string.find(n, "seat", 1, true) or string.find(n, "chair", 1, true) then
-						if findSeatChessRoot(part) then
-							local d = (part.Position - rootPart.Position).Magnitude
-							if d < bestDistance then bestSeat, bestDistance = part, d end
-						end
-					end
-				end
-			end
-			if bestSeat then seat, seatSource = bestSeat, "nearby custom seat (Humanoid.Sit)" end
-		end
-	end
-	local seatChessRoot = findSeatChessRoot(seat)
 	local cam = workspace.CurrentCamera
-	local refPos = (seat and seat.Position) or (rootPart and rootPart.Position) or (cam and cam.CFrame.Position) or Vector3.zero
-	local roots, seenRoots = {}, {}
-	local function isOwnVisual(inst)
-		local cur = inst
-		while cur and cur ~= workspace do
-			local name = tostring(cur.Name or "")
-			if name == "ChessHintVisuals" or name == "ChessAssistArrowGui" or name == "ChessBestMoveGui" then return true end
-			cur = cur.Parent
-		end
-		return false
-	end
-	local function addRoot(inst)
-		if isContainer(inst) and inst ~= workspace and not isOwnVisual(inst) and not seenRoots[inst] then
-			seenRoots[inst] = true
-			roots[#roots + 1] = inst
-		end
-	end
-	local function addAncestors(inst, count)
-		local cur = inst
-		for _ = 1, count do
-			if not cur or cur == workspace then break end
-			addRoot(cur)
-			cur = cur.Parent
-		end
-	end
-
-	-- المسار القديم يبقى مدعوماً، لكن ليس شرطاً.
-	local legacy = workspace:FindFirstChild("ChessSystem")
-	if legacy then
-		addRoot(legacy)
-		for _, child in ipairs(legacy:GetChildren()) do addRoot(child) end
-	end
-
-	-- إذا كان اللاعب جالساً، افحص جذر ChessTableset المرتبط بالمقعد قبل المسح العام.
-	if seat then
-		addAncestors(seat, 7)
-		if seatChessRoot then addRoot(seatChessRoot) end
-	end
-
-	-- Tags اختيارية ومفيدة في الألعاب التي تضع وسوماً للطاولة/اللوحة.
-	local tagNames = {"ChessTable", "ChessBoard", "Chess"}
-	local okCollection, collection = pcall(function() return game:GetService("CollectionService") end)
-	if okCollection and collection then
-		for _, tag in ipairs(tagNames) do
-			local okTagged, tagged = pcall(function() return collection:GetTagged(tag) end)
-			if okTagged and type(tagged) == "table" then
-				for _, inst in ipairs(tagged) do addAncestors(inst, 3) end
-			end
-		end
-	end
-
-	-- فحص أسماء/خصائص مرشّحة فقط. لا نحلّل كل Model عشوائياً ولا نفترض اسم جذر ثابت.
-	local okDesc, descendants = false, nil
-	-- عند وجود ChessTableset مرتبط بالمقعد، لا داعي لمسح كل Workspace بحثاً عن أسماء عشوائية.
-	if not seatChessRoot then okDesc, descendants = pcall(function() return workspace:GetDescendants() end) end
-	if okDesc and type(descendants) == "table" then
-		for _, inst in ipairs(descendants) do
-			if isContainer(inst) and not isOwnVisual(inst) then
-				local n = normInstanceName(inst.Name)
-				local hasTagAttr = false
-				pcall(function()
-					hasTagAttr = inst:GetAttribute("IsChessTable") == true
-						or inst:GetAttribute("ChessTable") == true
-						or inst:GetAttribute("IsChessBoard") == true
-				end)
-				local likelyName = string.find(n, "chess", 1, true) or string.find(n, "board", 1, true)
-					or string.find(n, "table", 1, true) or string.find(n, "tile", 1, true)
-				if hasTagAttr or likelyName then addAncestors(inst, 3) end
-				-- يلتقط البنى ذات الأسماء العامة مثل TableA/Board01 إذا كانت المجلدات قياسية.
-				if findDirectAlias(inst, WHITE_FOLDER_NAMES) and findDirectAlias(inst, BLACK_FOLDER_NAMES)
-					and findDirectAlias(inst, BOARD_FOLDER_NAMES) then
-					addRoot(inst)
-				end
-			end
-		end
-	end
-
-	local byChessFolder = {}
-	local list, scanned, rejected, unmatched = {}, 0, 0, 0
-	local rejectionSamples, unmatchedSamples = {}, {}
-	for _, candidateRoot in ipairs(roots) do
-		scanned += 1
-		local adapter = resolveTableAdapter(candidateRoot)
-		-- بعض التجارب (ومنها البنية الظاهرة في تقرير المستخدم) تضع الكراسي واللوحة
-		-- والقطع في Models مختلفة، لا في White/Black/Board folders متجاورة.
-		-- نسمح بمسار فيزيائي مرشح فقط لجذر ChessTableset الذي يحتوي مقعد اللاعب.
-		if not adapter and seatChessRoot and candidateRoot == seatChessRoot then
-			adapter = {mode = "physical", searchRoot = candidateRoot, chessFolder = candidateRoot,
-				tableRoot = candidateRoot, boardFolder = nil, whiteFolder = nil, blackFolder = nil}
-		end
-		if adapter then
-			local chessFolder = adapter.chessFolder
-			if not byChessFolder[chessFolder] then
-				byChessFolder[chessFolder] = true
-				local tableRoot = chessFolder
-				if normInstanceName(chessFolder.Name) == "chess" and isContainer(chessFolder.Parent) then
-					tableRoot = chessFolder.Parent
-				end
-				adapter.tableRoot = tableRoot
-				tableAdapterCache[tableRoot] = adapter
-				local boardPos = getPartPos(adapter.boardFolder) or getPartPos(tableRoot)
-				local dist = boardPos and (boardPos - refPos).Magnitude or math.huge
-				local seated = false
-				if seat then
-					local okSeat, value = pcall(function() return seat:IsDescendantOf(tableRoot) end)
-					seated = okSeat and value == true
-				end
-				if dist <= MAX_TABLE_DISTANCE or seated then
-					local id = tableStableKey(tableRoot)
-					list[#list + 1] = {
-						tbl = tableRoot, name = tableRoot.Name, id = id, dist = dist,
-						seated = seated, adapter = adapter,
-					}
-				else
-					rejected += 1
-					if #rejectionSamples < 3 then rejectionSamples[#rejectionSamples + 1] = tableRoot.Name .. " (بعيد " .. string.format("%.0f", dist) .. " studs)" end
-				end
-			end
-		else
-			unmatched += 1
-			if #unmatchedSamples < 3 then unmatchedSamples[#unmatchedSamples + 1] = candidateRoot.Name end
-		end
-	end
-
-	table.sort(list, function(a, b)
-		if a.seated ~= b.seated then return a.seated end
-		return a.dist < b.dist
-	end)
-	local seatText = seat and ("Seat=" .. seat:GetFullName() .. " [" .. seatSource .. "]") or "SeatPart=nil (لا يوجد مقعد قياسي أو مقعد مخصص موثوق قرب اللاعب)"
-	local rejectsText = (#rejectionSamples > 0) and table.concat(rejectionSamples, " | ") or "none"
-	local unmatchedText = (#unmatchedSamples > 0) and table.concat(unmatchedSamples, ",") or "none"
-	local seatTreeText = "seatRoot=nil"
-	if seatChessRoot then
-		local childNames = {}
-		for _, ch in ipairs(seatChessRoot:GetChildren()) do
-			if #childNames >= 12 then break end
-			childNames[#childNames + 1] = ch.Name .. "[" .. ch.ClassName .. "]"
-		end
-		seatTreeText = "seatRoot=" .. seatChessRoot:GetFullName() .. " children=" .. table.concat(childNames, ",")
-	end
-	lastDiscoveryReport = string.format(
-		"Discovery: %d candidate roots checked; %d candidate adapters; %d unmatched roots; %d out-of-range; %s; %s; unmatched=%s; far=%s",
-		scanned, #list, unmatched, rejected, seatText, seatTreeText, unmatchedText, rejectsText
-	)
-	lastPhysicalDiscoveryReport = lastDiscoveryReport
-	return list
-end
-
-local function listChessTables(forceRefresh)
-	if forceRefresh or tick() - discoveryCache.at >= DISCOVERY_CACHE_SECONDS then
-		discoveryCache.list = buildChessTableList()
-		discoveryCache.at = tick()
-	end
+	local refPos = root and root.Position or (cam and cam.CFrame.Position) or Vector3.zero
 	local list = {}
-	local char = player.Character
-	local rootPart = char and char:FindFirstChild("HumanoidRootPart")
-	local hum = char and char:FindFirstChildWhichIsA("Humanoid")
-	local seat = hum and hum.SeatPart
-	local cam = workspace.CurrentCamera
-	local refPos = (seat and seat.Position) or (rootPart and rootPart.Position) or (cam and cam.CFrame.Position) or Vector3.zero
-	for _, entry in ipairs(discoveryCache.list) do
-		if entry.tbl and entry.tbl.Parent then
-			local copy = table.clone(entry)
-			local okSeat, value = false, false
-			if seat then okSeat, value = pcall(function() return seat:IsDescendantOf(entry.tbl) end) end
-			copy.seated = okSeat and value == true
-			local boardPos = (entry.adapter and getPartPos(entry.adapter.boardFolder)) or getPartPos(entry.tbl)
-			copy.dist = boardPos and (boardPos - refPos).Magnitude or math.huge
-			if copy.dist <= MAX_TABLE_DISTANCE or copy.seated then list[#list + 1] = copy end
+	for _, child in ipairs(chessSystem:GetChildren()) do
+		local chessFolder = child:FindFirstChild("Chess")
+		if chessFolder and chessFolder:FindFirstChild("White") and chessFolder:FindFirstChild("Black") then
+			local pos = getPartPos(child:FindFirstChild("MatchBoard")) or getPartPos(chessFolder)
+			local d = pos and (pos - refPos).Magnitude or math.huge
+			local seated = false
+			if seat then
+				local okS, inside = pcall(function() return seat:IsDescendantOf(child) end)
+				if not okS then diag("seat check", inside) end
+				seated = okS and inside == true
+			end
+			list[#list + 1] = {tbl = child, name = child.Name, dist = d, seated = seated}
 		end
 	end
-	table.sort(list, function(a, b)
-		if a.seated ~= b.seated then return a.seated end
-		return a.dist < b.dist
+	table.sort(list, function(x, y)
+		if x.seated ~= y.seated then return x.seated end
+		return x.dist < y.dist
 	end)
 	return list
-end
-
--- Screen-UI board adapter: separate from the existing physical-table adapter.
--- Supports regular 8x8 GuiObject grids and named Board/Squares layers across ScreenGuis; unknown piece identities are never guessed.
-function uiBoard.isGuiVisible(obj, screen)
-	if not obj or not obj:IsA("GuiObject") then return false end
-	local ok, visible = pcall(function()
-		if not screen.Enabled then return false end
-		if obj.AbsoluteSize.X < 1 or obj.AbsoluteSize.Y < 1 then return false end
-		local cur = obj
-		while cur and cur ~= screen do
-			if cur:IsA("GuiObject") and not cur.Visible then return false end
-			cur = cur.Parent
-		end
-		return cur == screen
-	end)
-	return ok and visible == true
-end
-
-function uiBoard.getScreenGui(obj)
-	local cur = obj
-	while cur do
-		if cur:IsA("ScreenGui") then return cur end
-		cur = cur.Parent
-	end
-	return nil
-end
-
--- Some experiences split one visual board across multiple ScreenGuis.
--- Validate visibility against the object's own ScreenGui instead of forcing every
--- board layer and piece sprite to belong to one ScreenGui hierarchy.
-function uiBoard.isGuiVisibleAny(obj)
-	if not obj or not obj:IsA("GuiObject") then return false end
-	local ok, visible = pcall(function()
-		if obj.AbsoluteSize.X < 1 or obj.AbsoluteSize.Y < 1 then return false end
-		local cur = obj
-		while cur do
-			if cur:IsA("GuiObject") and not cur.Visible then return false end
-			if cur:IsA("ScreenGui") then return cur.Enabled == true end
-			cur = cur.Parent
-		end
-		return false
-	end)
-	return ok and visible == true
-end
-
-function uiBoard.isVisibleForWrapper(obj, wrapper)
-	if wrapper and wrapper.screenGuis then return uiBoard.isGuiVisibleAny(obj) end
-	return wrapper and uiBoard.isGuiVisible(obj, wrapper.screenGui) or false
-end
-
-function uiBoard.collectScreenObjects(screens)
-	local all, seen = {}, {}
-	for _, screen in ipairs(screens or {}) do
-		local ok, descendants = pcall(function() return screen:GetDescendants() end)
-		if ok and type(descendants) == "table" and #descendants <= 12000 then
-			for _, obj in ipairs(descendants) do
-				if not seen[obj] then
-					seen[obj] = true
-					all[#all + 1] = obj
-				end
-			end
-		end
-	end
-	return all
-end
-
-function uiBoard.isTileCandidate(obj, screen)
-	if not uiBoard.isGuiVisible(obj, screen) then return false end
-	local class = obj.ClassName
-	if class ~= "Frame" and class ~= "ImageLabel" and class ~= "ImageButton" and class ~= "TextButton" then return false end
-	local ok, good = pcall(function()
-		local size = obj.AbsoluteSize
-		if size.X < 14 or size.Y < 14 then return false end
-		local cam = workspace.CurrentCamera
-		local viewport = cam and cam.ViewportSize or Vector2.new(4096, 4096)
-		if size.X > viewport.X * 0.48 or size.Y > viewport.Y * 0.48 then return false end
-		local ratio = size.X / math.max(1, size.Y)
-		if ratio < 0.82 or ratio > 1.22 then return false end
-		if obj:IsA("ImageLabel") or obj:IsA("ImageButton") then
-			return obj.Image ~= "" or obj.BackgroundTransparency < 0.95
-		end
-		return obj.BackgroundTransparency < 0.98 or string.find(string.lower(obj.Name), "tile", 1, true)
-			or string.find(string.lower(obj.Name), "square", 1, true)
-	end)
-	return ok and good == true
-end
-
-function uiBoard.cluster(values, tolerance)
-	table.sort(values)
-	local out = {}
-	for _, value in ipairs(values) do
-		local last = out[#out]
-		if not last or math.abs(value - last.center) > tolerance then
-			out[#out + 1] = {center = value, sum = value, count = 1}
-		else
-			last.sum += value
-			last.count += 1
-			last.center = last.sum / last.count
-		end
-	end
-	return out
-end
-
-function uiBoard.colorOf(obj)
-	local ok, c = pcall(function()
-		if obj.BackgroundTransparency < 0.75 then return obj.BackgroundColor3 end
-		return nil
-	end)
-	return ok and c or nil
-end
-
-function uiBoard.colorDiff(a, b)
-	if not a or not b then return 0 end
-	return math.abs(a.R - b.R) + math.abs(a.G - b.G) + math.abs(a.B - b.B)
-end
-
-function uiBoard.evaluateGrid(screen, group)
-	if #group < 56 then return nil end
-	local xs, ys = {}, {}
-	for _, rec in ipairs(group) do
-		xs[#xs + 1] = rec.x
-		ys[#ys + 1] = rec.y
-	end
-	local tolX = math.max(3, group[1].w * 0.22)
-	local tolY = math.max(3, group[1].h * 0.22)
-	local xc = uiBoard.cluster(xs, tolX)
-	local yc = uiBoard.cluster(ys, tolY)
-	if #xc < 8 or #yc < 8 then return nil end
-	local cellMap = {}
-	for yi = 1, #yc do cellMap[yi] = {} end
-	for _, rec in ipairs(group) do
-		local xi, yi, xd, yd = nil, nil, math.huge, math.huge
-		for i, cl in ipairs(xc) do local d = math.abs(rec.x - cl.center); if d < xd then xi, xd = i, d end end
-		for i, cl in ipairs(yc) do local d = math.abs(rec.y - cl.center); if d < yd then yi, yd = i, d end end
-		if xi and yi and xd <= tolX and yd <= tolY then
-			local old = cellMap[yi][xi]
-			if not old or (rec.w * rec.h) > (old.w * old.h) then cellMap[yi][xi] = rec end
-		end
-	end
-	local best = nil
-	for xStart = 1, #xc - 7 do
-		for yStart = 1, #yc - 7 do
-			local cells, found = {}, 0
-			for r = 1, 8 do
-				cells[r] = {}
-				for c = 1, 8 do
-					local rec = cellMap[yStart + r - 1] and cellMap[yStart + r - 1][xStart + c - 1]
-					cells[r][c] = rec
-					if rec then found += 1 end
-				end
-			end
-			if found >= 56 then
-				local dx, dy = {}, {}
-				for i = 1, 7 do
-					dx[i] = xc[xStart + i].center - xc[xStart + i - 1].center
-					dy[i] = yc[yStart + i].center - yc[yStart + i - 1].center
-				end
-				table.sort(dx); table.sort(dy)
-				local mx, my = dx[4], dy[4]
-				local regular = mx > 4 and my > 4
-				for i = 1, 7 do
-					if math.abs(dx[i] - mx) > mx * 0.24 or math.abs(dy[i] - my) > my * 0.24 then regular = false end
-				end
-				local ratio = mx / math.max(1, my)
-				if regular and ratio >= 0.78 and ratio <= 1.28 then
-					local alternating, edgeCount = 0, 0
-					for r = 1, 8 do
-						for c = 1, 8 do
-							local a = cells[r][c] and cells[r][c].color
-							if a then
-								if c < 8 then
-									local b = cells[r][c + 1] and cells[r][c + 1].color
-									if b then edgeCount += 1; if uiBoard.colorDiff(a, b) > 0.18 then alternating += 1 end end
-								end
-								if r < 8 then
-									local b = cells[r + 1][c] and cells[r + 1][c].color
-									if b then edgeCount += 1; if uiBoard.colorDiff(a, b) > 0.18 then alternating += 1 end end
-								end
-							end
-						end
-					end
-					local checker = edgeCount > 0 and (alternating / edgeCount) or 0
-					if found >= 60 or checker >= 0.56 then
-						local score = found * 10 + checker * 90 + math.min(20, #group * 0.02)
-						if not best or score > best.score then
-							best = {cells = cells, score = score, found = found, checker = checker,
-								left = xc[xStart].center - group[1].w / 2,
-							top = yc[yStart].center - group[1].h / 2,
-								cellW = mx, cellH = my, screen = screen}
-						end
-					end
-				end
-			end
-		end
-	end
-	return best
-end
-
-function uiBoard.readText(obj)
-	local ok, value = pcall(function()
-		if obj:IsA("TextLabel") or obj:IsA("TextButton") or obj:IsA("TextBox") then return obj.Text end
-		return nil
-	end)
-	return ok and type(value) == "string" and value or nil
-end
-
-function uiBoard.attr(obj, names)
-	for _, name in ipairs(names) do
-		local ok, value = pcall(function() return obj:GetAttribute(name) end)
-		if ok and value ~= nil then return tostring(value) end
-	end
-	return nil
-end
-
-function uiBoard.normalizeSide(value)
-	local v = string.lower(tostring(value or ""))
-	if v == "white" or v == "w" or v == "light" or v == "ivory" then return "White" end
-	if v == "black" or v == "b" or v == "dark" then return "Black" end
-	return nil
-end
-
-function uiBoard.pathInfo(obj, stopRoot)
-	local flags, names = {}, {}
-	local cur = obj
-	for depth = 1, 18 do
-		if not cur then break end
-		local rawName = tostring(cur.Name or "")
-		local low = normInstanceName(rawName)
-		flags[low] = true
-		names[#names + 1] = rawName
-		if cur == stopRoot then break end
-		cur = cur.Parent
-	end
-	local excludedNames = {
-		background = true, bgstyle = true, floater = true, coords = true, coordinates = true,
-		highlights = true, hints = true, tutorialstars = true, variant = true,
-	}
-	local excluded = false
-	for name in pairs(excludedNames) do
-		if flags[name] then excluded = true; break end
-	end
-	if flags["file1"] or flags["file2"] or flags["file3"] or flags["file4"] or flags["file5"]
-		or flags["file6"] or flags["file7"] or flags["file8"]
-		or flags["rank1"] or flags["rank2"] or flags["rank3"] or flags["rank4"]
-		or flags["rank5"] or flags["rank6"] or flags["rank7"] or flags["rank8"] then excluded = true end
-	local inPieces = flags.pieces or flags.chesspieces or flags.piececontainer or flags.chesspiececontainer
-		or flags.pieceslayer or flags.piecelayer or flags.piecevisuals or flags.chessmen or flags.gamepieces
-	return flags, table.concat(names, " "), inPieces == true, excluded, flags.shades == true
-end
-
-function uiBoard.isDescendantOf(obj, root)
-	local cur = obj
-	while cur do
-		if cur == root then return true end
-		cur = cur.Parent
-	end
-	return false
-end
-
-function uiBoard.imageData(obj)
-	local data = {asset = nil, assetId = nil, tint = nil, brightness = nil,
-		offX = 0, offY = 0, rectW = 0, rectH = 0, transparency = 0, zIndex = 0}
-	local ok = pcall(function()
-		if obj:IsA("ImageLabel") or obj:IsA("ImageButton") then
-			data.asset = obj.Image
-			data.tint = obj.ImageColor3
-			data.transparency = obj.ImageTransparency
-			data.zIndex = obj.ZIndex
-			local off, size = obj.ImageRectOffset, obj.ImageRectSize
-			data.offX, data.offY = math.floor(off.X + 0.5), math.floor(off.Y + 0.5)
-			data.rectW, data.rectH = math.floor(size.X + 0.5), math.floor(size.Y + 0.5)
-			if data.tint then
-				data.brightness = 0.2126 * data.tint.R + 0.7152 * data.tint.G + 0.0722 * data.tint.B
-			end
-		end
-	end)
-	if not ok then return data end
-	if type(data.asset) == "string" and data.asset ~= "" then
-		data.assetId = string.match(data.asset, "%d+") or data.asset
-	end
-	local tint = data.tint
-	local tr, tg, tb = 20, 20, 20
-	if tint then
-		tr = math.floor(math.clamp(tint.R, 0, 1) * 20 + 0.5)
-		tg = math.floor(math.clamp(tint.G, 0, 1) * 20 + 0.5)
-		tb = math.floor(math.clamp(tint.B, 0, 1) * 20 + 0.5)
-	end
-	if data.assetId then
-		data.baseKey = tostring(data.assetId) .. "|" .. data.offX .. "," .. data.offY .. "," .. data.rectW .. "," .. data.rectH
-		data.fullKey = data.baseKey .. "|t=" .. tr .. "," .. tg .. "," .. tb
-	end
-	return data
-end
-
-function uiBoard.pieceInfo(obj, screen, assetMap, tintSide, inPieces)
-	local flags, joined = uiBoard.pathInfo(obj, screen)
-	local text = uiBoard.readText(obj) or ""
-	local pType = getPieceType(joined)
-	local side = nil
-	local typeAttrs = {"PieceType", "ChessPieceType", "Type", "Kind", "ChessType"}
-	local sideAttrs = {"PieceColor", "Side", "Team", "ChessSide", "OwnerSide", "PlayerColor", "ColorSide"}
-	local cur = obj
-	for depth = 1, 12 do
-		if not cur then break end
-		local aType = uiBoard.attr(cur, typeAttrs)
-		local aSide = uiBoard.attr(cur, sideAttrs)
-		if aType then pType = getPieceType(aType) or pType end
-		if not side and aSide then side = uiBoard.normalizeSide(aSide) end
-		cur = cur.Parent
-	end
-	if not side then
-		for name in pairs(flags) do
-			if string.find(name, "white", 1, true) or string.find(name, "light", 1, true) or name == "ivory" then side = "White"; break end
-			if string.find(name, "black", 1, true) or string.find(name, "dark", 1, true) then side = "Black"; break end
-		end
-	end
-	local glyphs = {
-		["♔"] = {"King", "White"}, ["♕"] = {"Queen", "White"}, ["♖"] = {"Rook", "White"},
-		["♗"] = {"Bishop", "White"}, ["♘"] = {"Knight", "White"}, ["♙"] = {"Pawn", "White"},
-		["♚"] = {"King", "Black"}, ["♛"] = {"Queen", "Black"}, ["♜"] = {"Rook", "Black"},
-		["♝"] = {"Bishop", "Black"}, ["♞"] = {"Knight", "Black"}, ["♟"] = {"Pawn", "Black"},
-	}
-	for glyph, pair in pairs(glyphs) do
-		if string.find(text, glyph, 1, true) then pType, side = pair[1], pair[2]; break end
-	end
-	-- Single-letter algebraic labels such as File2='b' are coordinates, not pieces.
-	-- Accept a one-letter piece code only inside the dedicated Pieces layer.
-	if not pType and inPieces and #text == 1 then
-		local letter = string.lower(text)
-		local map = {p = "Pawn", n = "Knight", b = "Bishop", r = "Rook", q = "Queen", k = "King"}
-		pType = map[letter]
-	end
-	local data = uiBoard.imageData(obj)
-	local asset = data.asset
-	if asset and asset ~= "" then
-		local function applyMapEntry(entry)
-			if type(entry) == "string" then
-				pType = getPieceType(entry) or pType
-				local low = string.lower(entry)
-				if not side and string.find(low, "white", 1, true) then side = "White"
-				elseif not side and string.find(low, "black", 1, true) then side = "Black" end
-			elseif type(entry) == "table" then
-				pType = getPieceType(entry.type or entry.PieceType or entry.piece) or pType
-				side = uiBoard.normalizeSide(entry.color or entry.side or entry.PieceColor) or side
-			end
-		end
-		local manualEntry = assetMap[data.fullKey] or assetMap[data.baseKey] or assetMap[asset] or assetMap[data.assetId]
-		local autoMap = env.__CAUIPieceMapAuto
-		local autoEntry = type(autoMap) == "table" and (autoMap[data.fullKey] or autoMap[data.baseKey] or autoMap[asset] or autoMap[data.assetId]) or nil
-		applyMapEntry(autoEntry)
-		applyMapEntry(manualEntry) -- explicit user mapping always wins
-	end
-	side = side or tintSide
-	return pType, side, asset, joined, text, data
-end
-
-function uiBoard.describePieceVisual(obj, wrapper)
-	local data = uiBoard.imageData(obj)
-	local p, z = obj.AbsolutePosition, obj.AbsoluteSize
-	local cx, cy = p.X + z.X / 2, p.Y + z.Y / 2
-	local col = (cx - wrapper.left) / math.max(1, wrapper.cellW)
-	local row = (cy - wrapper.top) / math.max(1, wrapper.cellH)
-	local _, path, inPieces, excluded, inShades = uiBoard.pathInfo(obj, wrapper.geometryContainer)
-	return tostring(obj.Name) .. "|class=" .. obj.ClassName .. "|asset=" .. tostring(data.asset or "none")
-		.. "|rect=" .. data.offX .. "," .. data.offY .. "," .. data.rectW .. "," .. data.rectH
-		.. "|tint=" .. (data.tint and string.format("%.2f,%.2f,%.2f", data.tint.R, data.tint.G, data.tint.B) or "none")
-		.. "|alpha=" .. string.format("%.2f", data.transparency or 0)
-		.. "|z=" .. tostring(data.zIndex) .. "|cell=" .. string.format("%.2f,%.2f", col, row)
-		.. "|pieces=" .. tostring(inPieces) .. "|shade=" .. tostring(inShades)
-		.. "|excluded=" .. tostring(excluded) .. "|path=" .. string.sub(path, 1, 120)
-end
-
-function uiBoard.screenCandidates(force)
-	if not force and tick() - uiBoard.cacheAt < 1.0 then return uiBoard.cache end
-	local playerGui = player:FindFirstChildOfClass("PlayerGui") or player:FindFirstChild("PlayerGui")
-	if not playerGui then
-		uiBoard.cache, uiBoard.report, uiBoard.cacheAt = {}, "PlayerGui not available", tick()
-		return uiBoard.cache
-	end
-	local screens = {}
-	for _, inst in ipairs(playerGui:GetDescendants()) do
-		if inst:IsA("ScreenGui") and inst.Name ~= "ChessBestMoveGui" and inst.Name ~= "ChessAssistArrowGui" then
-			local ok, enabled = pcall(function() return inst.Enabled end)
-			if ok and enabled then screens[#screens + 1] = inst end
-		end
-	end
-	local found, screenStats = {}, {}
-	for _, screen in ipairs(screens) do
-		local screenFoundStart = #found
-		local okDesc, descendants = pcall(function() return screen:GetDescendants() end)
-		if okDesc and type(descendants) == "table" and #descendants <= 5000 then
-			local candidates = {}
-			local classCounts, viewportSamples = {}, {}
-			for _, obj in ipairs(descendants) do
-				classCounts[obj.ClassName] = (classCounts[obj.ClassName] or 0) + 1
-				if obj:IsA("ViewportFrame") and #viewportSamples < 5 then
-					local nested, parts, models, worldModels = {}, 0, 0, 0
-					local okNested, nestedResult = pcall(function() return obj:GetDescendants() end)
-					if okNested then nested = nestedResult end
-					for _, child in ipairs(nested) do
-						if child:IsA("BasePart") then parts += 1 end
-						if child:IsA("Model") then models += 1 end
-						if child:IsA("WorldModel") then worldModels += 1 end
-					end
-					local vp, vs = obj.AbsolutePosition, obj.AbsoluteSize
-					local hasCamera = false; pcall(function() hasCamera = obj.CurrentCamera ~= nil end)
-					viewportSamples[#viewportSamples + 1] = obj.Name .. "[parts=" .. parts .. ",models=" .. models .. ",worldModels=" .. worldModels .. ",camera=" .. tostring(hasCamera) .. ",pos=" .. math.floor(vp.X) .. "," .. math.floor(vp.Y) .. ",size=" .. math.floor(vs.X) .. "x" .. math.floor(vs.Y) .. "]"
-				end
-				if uiBoard.isTileCandidate(obj, screen) then
-					local p, z = obj.AbsolutePosition, obj.AbsoluteSize
-					candidates[#candidates + 1] = {obj = obj, x = p.X + z.X / 2, y = p.Y + z.Y / 2, w = z.X, h = z.Y, color = uiBoard.colorOf(obj)}
-				end
-			end
-			local classSummary = {}
-			for _, className in ipairs({"Frame", "ImageLabel", "ImageButton", "TextButton", "TextLabel", "CanvasGroup", "ScrollingFrame", "ViewportFrame"}) do
-				if classCounts[className] then classSummary[#classSummary + 1] = className .. "=" .. classCounts[className] end
-			end
-			screenStats[#screenStats + 1] = screen.Name .. ":gui=" .. #descendants .. ",squareCandidates=" .. #candidates
-				.. ",classes=" .. table.concat(classSummary, ",")
-				.. (#viewportSamples > 0 and (",viewports=" .. table.concat(viewportSamples, " || ")) or "")
-			local groups = {}
-			for _, rec in ipairs(candidates) do
-				local g
-				for _, prior in ipairs(groups) do
-					if math.abs(rec.w - prior.w) <= math.max(4, prior.w * 0.12)
-						and math.abs(rec.h - prior.h) <= math.max(4, prior.h * 0.12) then g = prior; break end
-				end
-				if not g then g = {w = rec.w, h = rec.h, items = {}}; groups[#groups + 1] = g end
-				g.items[#g.items + 1] = rec
-			end
-			for _, group in ipairs(groups) do
-				local grid = uiBoard.evaluateGrid(screen, group.items)
-				if grid then
-					local name = "ScreenUI:" .. screen.Name .. ":" .. tostring(math.floor(grid.left)) .. ":" .. tostring(math.floor(grid.top))
-					local wrapper = {__caUIBoard = true, Name = name, id = name, screenGui = screen, screenObjects = descendants,
-						cells = grid.cells, left = grid.left, top = grid.top, cellW = grid.cellW, cellH = grid.cellH,
-						score = grid.score, foundCells = grid.found, checker = grid.checker, objectsAt = tick()}
-					wrapper.GetFullName = function(self) return self.Name end
-					found[#found + 1] = wrapper
-				end
-			end
-			-- Named container adapter for chess UIs that render the board as one 8x8
-			-- surface instead of 64 separate square GuiObjects. This specifically supports
-			-- Board + Squares(CanvasGroup) layouts such as the structure reported by the user.
-			-- CanvasGroup is a GuiObject and its descendants remain discoverable, but it is
-			-- not itself a square tile; use the verified square container bounds as geometry.
-			if #found == screenFoundStart then
-				local namedCandidates = {}
-				for _, boardObj in ipairs(descendants) do
-					local boardName = string.lower(tostring(boardObj.Name or ""))
-					if boardObj:IsA("Frame") and (boardName == "board" or boardName == "chessboard" or boardName == "boardframe")
-						and uiBoard.isGuiVisible(boardObj, screen) then
-						local bp, bz = boardObj.AbsolutePosition, boardObj.AbsoluteSize
-						local cam = workspace.CurrentCamera
-						local viewport = cam and cam.ViewportSize or Vector2.new(4096, 4096)
-						local ratio = bz.X / math.max(1, bz.Y)
-						local dimensionOK = bz.X >= 180 and bz.Y >= 180
-							and bz.X <= viewport.X * 0.92 and bz.Y <= viewport.Y * 1.60
-						local shapeOK = ratio >= 0.88 and ratio <= 1.12
-						if dimensionOK and shapeOK then
-							local squaresObj, coordsObj, overlapScore = nil, nil, 0
-							for _, child in ipairs(descendants) do
-								local childName = string.lower(tostring(child.Name or ""))
-								if child:IsA("GuiObject") and uiBoard.isGuiVisible(child, screen) then
-									local cp, cz = child.AbsolutePosition, child.AbsoluteSize
-									local overlapX = math.max(0, math.min(bp.X + bz.X, cp.X + cz.X) - math.max(bp.X, cp.X))
-									local overlapY = math.max(0, math.min(bp.Y + bz.Y, cp.Y + cz.Y) - math.max(bp.Y, cp.Y))
-									local overlap = (overlapX * overlapY) / math.max(1, bz.X * bz.Y)
-									if childName == "squares" and overlap >= 0.72 then
-										if not squaresObj or overlap > overlapScore then squaresObj, overlapScore = child, overlap end
-									elseif (childName == "coords" or childName == "coordinates") and overlap >= 0.05 then
-										coordsObj = child
-									end
-								end
-							end
-							-- Require a co-located Squares layer to avoid accepting ordinary square panels.
-							if squaresObj then
-								local cells = {}
-								for r = 1, 8 do
-									cells[r] = {}
-									for c = 1, 8 do cells[r][c] = {virtual = true} end
-								end
-								local name = "ScreenUIContainer:" .. screen.Name .. ":" .. tostring(math.floor(bp.X)) .. ":" .. tostring(math.floor(bp.Y))
-								local wrapper = {
-									__caUIBoard = true, Name = name, id = name, screenGui = screen,
-									 screenObjects = descendants, cells = cells,
-									 left = bp.X, top = bp.Y, cellW = bz.X / 8, cellH = bz.Y / 8,
-									 score = 720 + overlapScore * 100, foundCells = 64, checker = nil,
-									 geometryContainer = boardObj, squaresContainer = squaresObj, coordsContainer = coordsObj,
-									 geometryMode = "named-Board+Squares-CanvasGroup", objectsAt = tick()
-									}
-								wrapper.GetFullName = function(self) return self.Name end
-								found[#found + 1] = wrapper
-								namedCandidates[#namedCandidates + 1] = boardObj.Name .. ":" .. tostring(math.floor(bz.X)) .. "x" .. tostring(math.floor(bz.Y)) .. ":Squares=" .. squaresObj.ClassName
-							end
-						end
-					end
-				end
-				if #namedCandidates > 0 then
-					screenStats[#screenStats + 1] = "namedBoardAdapter=" .. table.concat(namedCandidates, ",")
-				end
-			end
-			-- Fallback for a single square board image with separate piece UI objects.
-			if #found == screenFoundStart then
-				for _, obj in ipairs(descendants) do
-					if (obj:IsA("ImageLabel") or obj:IsA("ImageButton")) and uiBoard.isGuiVisible(obj, screen) then
-						local low = string.lower(obj.Name)
-						local hasBoardName = string.find(low, "board", 1, true) or string.find(low, "chess", 1, true)
-						local p, z = obj.AbsolutePosition, obj.AbsoluteSize
-						local ratio = z.X / math.max(1, z.Y)
-						if hasBoardName and z.X >= 180 and z.Y >= 180 and ratio >= 0.9 and ratio <= 1.1 then
-							local cells = {}
-							for r = 1, 8 do
-								cells[r] = {}
-								for c = 1, 8 do
-									local center = Vector2.new(p.X + (c - 0.5) * z.X / 8, p.Y + (r - 0.5) * z.Y / 8)
-									cells[r][c] = {obj = obj, pos = Vector3.new(center.X, center.Y, 0), center = center, virtual = true}
-								end
-							end
-							local name = "ScreenUIImage:" .. screen.Name .. ":" .. tostring(math.floor(p.X)) .. ":" .. tostring(math.floor(p.Y))
-							local wrapper = {__caUIBoard = true, Name = name, id = name, screenGui = screen, screenObjects = descendants,
-								cells = cells, left = p.X, top = p.Y, cellW = z.X / 8, cellH = z.Y / 8,
-								score = 550, foundCells = 64, checker = 0, backgroundImage = obj, objectsAt = tick()}
-							wrapper.GetFullName = function(self) return self.Name end
-							found[#found + 1] = wrapper
-							break
-						end
-					end
-				end
-			end
-		end
-	end
-	-- Cross-ScreenGui fallback. A number of games split the board frame,
-	-- square layer, coordinates, and piece sprites into separate ScreenGuis.
-	-- Pair them by visible geometry, not by shared ancestry alone.
-	local crossLayerDiag = "crossLayer=not-needed"
-	if #found == 0 then
-		local globalObjects = uiBoard.collectScreenObjects(screens)
-		local boardCandidates, squareCandidates = {}, {}
-		for _, obj in ipairs(globalObjects) do
-			if uiBoard.isGuiVisibleAny(obj) and obj:IsA("GuiObject") then
-				local low = string.lower(tostring(obj.Name or ""))
-				local p, z = obj.AbsolutePosition, obj.AbsoluteSize
-				local ratio = z.X / math.max(1, z.Y)
-				if (low == "board" or low == "chessboard" or low == "boardframe")
-					and z.X >= 160 and z.Y >= 160 and ratio >= 0.84 and ratio <= 1.16 then
-					boardCandidates[#boardCandidates + 1] = obj
-				elseif low == "squares" or low == "board_squares" or low == "chesssquares" or low == "tiles" then
-					if z.X >= 120 and z.Y >= 120 and ratio >= 0.80 and ratio <= 1.20 then
-						squareCandidates[#squareCandidates + 1] = obj
-					end
-				end
-			end
-		end
-		local bestPair, bestPairScore = nil, -math.huge
-		local pairNotes = {}
-		for _, boardObj in ipairs(boardCandidates) do
-			local bp, bz = boardObj.AbsolutePosition, boardObj.AbsoluteSize
-			local bestSquares, bestOverlap = nil, 0
-			for _, squaresObj in ipairs(squareCandidates) do
-				if squaresObj ~= boardObj then
-					local cp, cz = squaresObj.AbsolutePosition, squaresObj.AbsoluteSize
-					local ox = math.max(0, math.min(bp.X + bz.X, cp.X + cz.X) - math.max(bp.X, cp.X))
-					local oy = math.max(0, math.min(bp.Y + bz.Y, cp.Y + cz.Y) - math.max(bp.Y, cp.Y))
-					local overlap = (ox * oy) / math.max(1, bz.X * bz.Y)
-					local centerError = (Vector2.new(cp.X + cz.X / 2, cp.Y + cz.Y / 2)
-						- Vector2.new(bp.X + bz.X / 2, bp.Y + bz.Y / 2)).Magnitude
-					if overlap > bestOverlap then bestOverlap, bestSquares = overlap, squaresObj end
-					local score = overlap * 100 - centerError * 0.05
-					if overlap >= 0.55 and score > bestPairScore then
-						local boardScreen = uiBoard.getScreenGui(boardObj)
-						if boardScreen then
-							bestPair = {board = boardObj, squares = squaresObj, boardScreen = boardScreen, overlap = overlap}
-							bestPairScore = score
-						end
-					end
-				end
-			end
-			local boardScreen = uiBoard.getScreenGui(boardObj)
-			pairNotes[#pairNotes + 1] = boardObj:GetFullName() .. "[" .. boardObj.ClassName .. "]="
-				.. tostring(math.floor(bz.X)) .. "x" .. tostring(math.floor(bz.Y)) .. ",SquaresBest="
-				.. tostring(bestSquares and bestSquares:GetFullName() or "none") .. ",overlap=" .. string.format("%.2f", bestOverlap)
-				.. ",screen=" .. tostring(boardScreen and boardScreen.Name or "none")
-		end
-		if bestPair then
-			local boardObj, squaresObj = bestPair.board, bestPair.squares
-			local bp, bz = boardObj.AbsolutePosition, boardObj.AbsoluteSize
-			local coordsObj, coordsOverlap = nil, 0
-			for _, obj in ipairs(globalObjects) do
-				local low = string.lower(tostring(obj.Name or ""))
-				if (low == "coords" or low == "coordinates") and obj:IsA("GuiObject") and uiBoard.isGuiVisibleAny(obj) then
-					local cp, cz = obj.AbsolutePosition, obj.AbsoluteSize
-					local ox = math.max(0, math.min(bp.X + bz.X, cp.X + cz.X) - math.max(bp.X, cp.X))
-					local oy = math.max(0, math.min(bp.Y + bz.Y, cp.Y + cz.Y) - math.max(bp.Y, cp.Y))
-					local overlap = (ox * oy) / math.max(1, bz.X * bz.Y)
-					if overlap > coordsOverlap then coordsObj, coordsOverlap = obj, overlap end
-				end
-			end
-			local cells = {}
-			for r = 1, 8 do
-				cells[r] = {}
-				for c = 1, 8 do cells[r][c] = {virtual = true} end
-			end
-			local name = "ScreenUIGlobalBoard:" .. boardObj:GetFullName() .. ":" .. tostring(math.floor(bp.X)) .. ":" .. tostring(math.floor(bp.Y))
-			local wrapper = {
-				__caUIBoard = true, Name = name, id = name, screenGui = bestPair.boardScreen,
-				screenGuis = screens, screenObjects = globalObjects, cells = cells,
-				left = bp.X, top = bp.Y, cellW = bz.X / 8, cellH = bz.Y / 8,
-				score = 850 + bestPair.overlap * 100, foundCells = 64, checker = nil,
-				geometryContainer = boardObj, squaresContainer = squaresObj, coordsContainer = coordsObj,
-				geometryMode = "cross-ScreenGui-Board+Squares", crossScreen = true, objectsAt = tick()
-			}
-			wrapper.GetFullName = function(self) return self.Name end
-			found[#found + 1] = wrapper
-			crossLayerDiag = "crossLayerAdapter=accepted;overlap=" .. string.format("%.2f", bestPair.overlap)
-				.. ";boardScreen=" .. bestPair.boardScreen.Name
-				.. ";squaresScreen=" .. tostring(uiBoard.getScreenGui(squaresObj) and uiBoard.getScreenGui(squaresObj).Name or "none")
-				.. ";globalObjects=" .. #globalObjects
-		else
-			crossLayerDiag = "crossLayerAdapter=not-accepted;boards=" .. #boardCandidates .. ";squares=" .. #squareCandidates
-				.. ";pairs=" .. table.concat(pairNotes, " || ")
-		end
-	end
-	table.sort(found, function(a, b) return a.score > b.score end)
-	uiBoard.cache, uiBoard.cacheAt = found, tick()
-	uiBoard.report = "UI discovery: screens=" .. #screens .. "; boards=" .. #found .. "; " .. table.concat(screenStats, " | ") .. "; " .. crossLayerDiag
-	if #found == 0 then
-		local visualSamples = {}
-		for _, screen in ipairs(screens) do
-			local ok, desc = pcall(function() return screen:GetDescendants() end)
-			if ok then
-				for _, obj in ipairs(desc) do
-					if #visualSamples >= 8 then break end
-					if obj:IsA("ImageLabel") or obj:IsA("ImageButton") or obj:IsA("Frame") then
-						if uiBoard.isGuiVisible(obj, screen) then
-							local p, z = obj.AbsolutePosition, obj.AbsoluteSize
-						local image = ""
-						pcall(function() if obj:IsA("ImageLabel") or obj:IsA("ImageButton") then image = obj.Image end end)
-						if z.X >= 100 and z.Y >= 100 then visualSamples[#visualSamples + 1] = obj.Name .. "[" .. obj.ClassName .. "]@" .. math.floor(p.X) .. "," .. math.floor(p.Y) .. "/" .. math.floor(z.X) .. "x" .. math.floor(z.Y) .. "/" .. tostring(image) end
-						end
-					end
-				end
-			end
-		end
-		local containerSamples = {}
-		for _, screen in ipairs(screens) do
-			local ok, desc = pcall(function() return screen:GetDescendants() end)
-			if ok then
-				for _, obj in ipairs(desc) do
-					local low = string.lower(tostring(obj.Name or ""))
-					if low == "board" or low == "chessboard" or low == "squares" or low == "coords" then
-						if obj:IsA("GuiObject") then
-							local p, z = obj.AbsolutePosition, obj.AbsoluteSize
-							local owner = uiBoard.getScreenGui(obj)
-							containerSamples[#containerSamples + 1] = obj.Name .. "[" .. obj.ClassName .. "]@" .. math.floor(p.X) .. "," .. math.floor(p.Y) .. "/" .. math.floor(z.X) .. "x" .. math.floor(z.Y) .. ",screen=" .. tostring(owner and owner.Name or "none")
-						end
-					end
-				end
-			end
-		end
-		uiBoard.report ..= "; no complete 8x8 GUI grid, verified Board+Squares container, or named board image found; namedContainers="
-			.. table.concat(containerSamples, " || ") .. "; large visuals=" .. table.concat(visualSamples, " || ")
-	end
-	return found
-end
-
-function uiBoard.active(choice, force)
-	local list = uiBoard.screenCandidates(force)
-	if #list == 0 then lastDiscoveryReport = uiBoard.report; return nil, "screen UI board not found", 0 end
-	if choice then
-		for _, item in ipairs(list) do if item.id == choice or item.Name == choice then return item, "screen UI selected", #list end end
-	end
-	return list[1], "screen UI board", #list
-end
-
-function uiBoard.runtimeInventory()
-	local lines, allLarge = {}, {}
-	local playerGui = player:FindFirstChildOfClass("PlayerGui") or player:FindFirstChild("PlayerGui")
-	local roots = {}
-	if playerGui then roots[#roots + 1] = {label = "PlayerGui", root = playerGui} end
-	roots[#roots + 1] = {label = "Workspace", root = workspace}
-	for _, entry in ipairs(roots) do
-		local ok, descendants = pcall(function() return entry.root:GetDescendants() end)
-		if not ok or type(descendants) ~= "table" then
-			lines[#lines + 1] = entry.label .. ":descendants unavailable"
-		else
-			local counts = {ScreenGui = 0, ViewportFrame = 0, SurfaceGui = 0, BillboardGui = 0, WorldModel = 0}
-			local samples = {}
-			for _, obj in ipairs(descendants) do
-				if counts[obj.ClassName] ~= nil then counts[obj.ClassName] += 1 end
-				if (obj:IsA("ViewportFrame") or obj:IsA("SurfaceGui") or obj:IsA("BillboardGui")) and #samples < 10 then
-					local extra = ""
-					if obj:IsA("ViewportFrame") then
-						local partCount, modelCount, wmCount, cameraSet = 0, 0, 0, false
-						local okChildren, children = pcall(function() return obj:GetDescendants() end)
-						if okChildren then
-							for _, child in ipairs(children) do
-								if child:IsA("BasePart") then partCount += 1 end
-								if child:IsA("Model") then modelCount += 1 end
-								if child:IsA("WorldModel") then wmCount += 1 end
-							end
-						end
-						pcall(function() cameraSet = obj.CurrentCamera ~= nil end)
-						extra = ",parts=" .. partCount .. ",models=" .. modelCount .. ",worldModels=" .. wmCount .. ",camera=" .. tostring(cameraSet)
-					elseif obj:IsA("SurfaceGui") or obj:IsA("BillboardGui") then
-						local adornee = nil; pcall(function() adornee = obj.Adornee end)
-						extra = ",adornee=" .. (adornee and adornee:GetFullName() or "nil")
-					end
-					local pos, size = Vector2.zero, Vector2.zero
-					pcall(function() pos, size = obj.AbsolutePosition, obj.AbsoluteSize end)
-					samples[#samples + 1] = obj.Name .. "[" .. obj.ClassName .. "]@" .. tostring(obj.Parent and obj.Parent.Name or "?")
-						.. ",pos=" .. math.floor(pos.X) .. "," .. math.floor(pos.Y) .. ",size=" .. math.floor(size.X) .. "x" .. math.floor(size.Y) .. extra
-				end
-				if obj:IsA("GuiObject") and #allLarge < 14 then
-					local pos, size = obj.AbsolutePosition, obj.AbsoluteSize
-					if size.X >= 120 and size.Y >= 120 then
-						local detail = obj.Name .. "[" .. obj.ClassName .. "]@" .. math.floor(pos.X) .. "," .. math.floor(pos.Y)
-							.. "/" .. math.floor(size.X) .. "x" .. math.floor(size.Y)
-						if obj:IsA("ImageLabel") or obj:IsA("ImageButton") then
-							local image = ""; pcall(function() image = obj.Image end)
-							detail ..= "/image=" .. string.sub(tostring(image), 1, 90)
-						end
-						allLarge[#allLarge + 1] = entry.label .. ":" .. detail
-					end
-				end
-			end
-			lines[#lines + 1] = entry.label .. ": ScreenGui=" .. counts.ScreenGui .. ", ViewportFrame=" .. counts.ViewportFrame
-				.. ", SurfaceGui=" .. counts.SurfaceGui .. ", BillboardGui=" .. counts.BillboardGui .. ", WorldModel=" .. counts.WorldModel
-				.. (#samples > 0 and (" | containers=" .. table.concat(samples, " || ")) or " | containers=none")
-		end
-	end
-	if #allLarge > 0 then lines[#lines + 1] = "LargeGuiObjects=" .. table.concat(allLarge, " || ") end
-	return table.concat(lines, "\n")
-end
-
-function uiBoard.parseCoordinates(wrapper)
-	local rankByRow, fileByCol = {}, {}
-	local labels = wrapper.screenObjects or wrapper.screenGui:GetDescendants()
-	for _, obj in ipairs(labels) do
-		if obj:IsA("TextLabel") or obj:IsA("TextButton") or obj:IsA("TextBox") then
-			if uiBoard.isVisibleForWrapper(obj, wrapper) then
-				local text = string.lower((uiBoard.readText(obj) or ""):gsub("%s+", ""))
-				local p, z = obj.AbsolutePosition, obj.AbsoluteSize
-				local cx, cy = p.X + z.X / 2, p.Y + z.Y / 2
-				if #text == 1 and text:match("[1-8]") then
-					local ri = math.floor((cy - wrapper.top) / wrapper.cellH) + 1
-					if ri >= 1 and ri <= 8 and (cx <= wrapper.left + wrapper.cellW * 0.28 or cx >= wrapper.left + wrapper.cellW * 7.72) then rankByRow[ri] = tonumber(text) end
-				elseif #text == 1 and text:match("[a-h]") then
-					local ci = math.floor((cx - wrapper.left) / wrapper.cellW) + 1
-					if ci >= 1 and ci <= 8 and (cy <= wrapper.top + wrapper.cellH * 0.32 or cy >= wrapper.top + wrapper.cellH * 7.68) then fileByCol[ci] = text end
-				end
-			end
-		end
-	end
-	local function direction(values, minCount)
-		local indexes = {}
-		for i = 1, 8 do if values[i] ~= nil then indexes[#indexes + 1] = i end end
-		if #indexes < minCount then return nil end
-		local first, second = indexes[1], indexes[2]
-		local delta = (values[second] > values[first]) and 1 or -1
-		local anchor = values[first] - (first - 1) * delta
-		if anchor ~= 1 and anchor ~= 8 and anchor ~= "a" and anchor ~= "h" then return nil end
-		for _, i in ipairs(indexes) do
-			local expected = anchor + (i - 1) * delta
-			if values[i] ~= expected then return nil end
-		end
-		return anchor, delta
-	end
-	local rankAnchor, rankDelta = direction(rankByRow, 4)
-	local fileAsNumbers = {}
-	for i, value in pairs(fileByCol) do fileAsNumbers[i] = string.byte(value) - 96 end
-	local fileAnchor, fileDelta = direction(fileAsNumbers, 4)
-	local rankTop = rankAnchor
-	local fileLeft = fileAnchor and string.char(96 + fileAnchor) or nil
-	local confirmed = rankAnchor ~= nil and fileAnchor ~= nil
-	if confirmed then
-		return {rankTop = rankTop, fileLeft = fileLeft, flipRows = rankTop == 8, flipCols = fileLeft == "h", confirmed = true,
-			how = "GUI coordinate labels: top rank " .. rankTop .. ", left file " .. fileLeft, source = "text-labels"}
-	end
-
-	-- Fallback: some chess UIs expose their logical squares as S1..S64 under
-	-- Squares(CanvasGroup), while the visible coordinate TextLabels are absent,
-	-- clipped, or not readable on mobile. Verify every square's physical center
-	-- against the expected row-major a1..h8 sequence before trusting orientation.
-	local squares = wrapper.squaresContainer
-	if squares and squares.Parent then
-		local byIndex, count = {}, 0
-		local ok, descendants = pcall(function() return squares:GetDescendants() end)
-		if ok then
-			for _, obj in ipairs(descendants) do
-				local idx = tonumber(string.match(tostring(obj.Name or ""), "^S(%d+)$"))
-				if idx and idx >= 1 and idx <= 64 and obj:IsA("GuiObject")
-					and uiBoard.isVisibleForWrapper(obj, wrapper) then
-					local p, z = obj.AbsolutePosition, obj.AbsoluteSize
-					local cx, cy = p.X + z.X / 2, p.Y + z.Y / 2
-					local screenCol = math.floor((cx - wrapper.left) / math.max(1, wrapper.cellW)) + 1
-					local screenRow = math.floor((cy - wrapper.top) / math.max(1, wrapper.cellH)) + 1
-					if screenRow >= 1 and screenRow <= 8 and screenCol >= 1 and screenCol <= 8 and not byIndex[idx] then
-						local centerX = wrapper.left + (screenCol - 0.5) * wrapper.cellW
-						local centerY = wrapper.top + (screenRow - 0.5) * wrapper.cellH
-						local dx = math.abs(cx - centerX) / math.max(1, wrapper.cellW)
-						local dy = math.abs(cy - centerY) / math.max(1, wrapper.cellH)
-						if dx <= 0.22 and dy <= 0.22 and z.X >= wrapper.cellW * 0.70 and z.Y >= wrapper.cellH * 0.70
-							and z.X <= wrapper.cellW * 1.30 and z.Y <= wrapper.cellH * 1.30 then
-							byIndex[idx] = {row = screenRow, col = screenCol, obj = obj}
-							count += 1
-						end
-					end
-				end
-			end
-		end
-		if count == 64 then
-			local matches = {}
-			for _, flipRows in ipairs({false, true}) do
-				for _, flipCols in ipairs({false, true}) do
-					local exact = true
-					for idx = 1, 64 do
-						local item = byIndex[idx]
-						local rank = math.floor((idx - 1) / 8) + 1
-						local file = ((idx - 1) % 8) + 1
-						local expectedRow = flipRows and (9 - rank) or rank
-						local expectedCol = flipCols and (9 - file) or file
-						if not item or item.row ~= expectedRow or item.col ~= expectedCol then exact = false; break end
-					end
-					if exact then matches[#matches + 1] = {flipRows = flipRows, flipCols = flipCols} end
-				end
-			end
-			if #matches == 1 then
-				local m = matches[1]
-				local rTop = m.flipRows and 8 or 1
-				local fLeft = m.flipCols and "h" or "a"
-				return {rankTop = rTop, fileLeft = fLeft, flipRows = m.flipRows, flipCols = m.flipCols,
-					confirmed = true, source = "square-index-geometry",
-					how = "verified S1-S64 geometry: S1=" .. (m.flipRows and "a1-screen-bottom" or "a1-screen-top")
-						.. ", S64=h8; row-major mapping uniquely matched all 64 square centers"}
-			end
-		end
-	end
-	return {rankTop = nil, fileLeft = nil, flipRows = false, flipCols = false, confirmed = false,
-		how = "GUI coordinate labels incomplete; S1-S64 square geometry did not uniquely confirm orientation", source = "unconfirmed"}
-end
-
-function uiBoard.clockValue(text)
-	if type(text) ~= "string" then return nil end
-	local h, mm, ss = text:match("(%d+):(%d%d):(%d%d)")
-	if h and mm and ss then return tonumber(h) * 3600 + tonumber(mm) * 60 + tonumber(ss) end
-	local m, sec = text:match("(%d+):(%d%d)")
-	if m and sec then return tonumber(m) * 60 + tonumber(sec) end
-	return nil
-end
-
-function uiBoard.scan(wrapper)
-	if not wrapper or not wrapper.__caUIBoard or not wrapper.screenGui or not wrapper.screenGui.Parent then
-		lastTableScanReason = "UI board container disappeared; refresh UI board discovery."
-		return nil
-	end
-	local screen = wrapper.screenGui
-	local tiles, tileSet = {}, {}
-	for r = 1, 8 do
-		tiles[r] = {}
-		for c = 1, 8 do
-			local rec = wrapper.cells[r][c]
-			local center, tileObject, virtual = nil, nil, false
-			if rec and rec.virtual and wrapper.backgroundImage and wrapper.backgroundImage.Parent then
-				local p, z = wrapper.backgroundImage.AbsolutePosition, wrapper.backgroundImage.AbsoluteSize
-				center = Vector2.new(p.X + (c - 0.5) * z.X / 8, p.Y + (r - 0.5) * z.Y / 8)
-				tileObject, virtual = wrapper.backgroundImage, true
-			elseif rec and rec.obj and rec.obj.Parent then
-				local p, z = rec.obj.AbsolutePosition, rec.obj.AbsoluteSize
-				center = Vector2.new(p.X + z.X / 2, p.Y + z.Y / 2)
-				tileObject, virtual = rec.obj, rec.virtual == true
-			else
-				-- Fill a small number of absent GUI tile objects from the verified 8x8 geometry.
-				center = Vector2.new(wrapper.left + (c - 0.5) * wrapper.cellW, wrapper.top + (r - 0.5) * wrapper.cellH)
-				virtual = true
-			end
-			tiles[r][c] = {obj = tileObject, pos = Vector3.new(center.X, center.Y, 0), center = center, virtual = virtual}
-			if tileObject then tileSet[tileObject] = true end
-		end
-	end
-	local coords = uiBoard.parseCoordinates(wrapper)
-	local orientKey = wrapper.Name
-	local rec = orientStore[orientKey]
-	if coords.confirmed then
-		if not rec then rec = {userRows = false, userCols = false}; orientStore[orientKey] = rec end
-		rec.flipRows, rec.flipCols, rec.confirmed, rec.how = coords.flipRows, coords.flipCols, true, coords.how
-	elseif not rec then
-		rec = {flipRows = false, flipCols = false, userRows = false, userCols = false, confirmed = false, how = coords.how}
-		orientStore[orientKey] = rec
-	end
-	local raw = {}
-	for r = 1, 8 do raw[r] = {} end
-	local collisions, unknown, samples, pieceCount = 0, {}, {}, 0
-	local assetMap = env.__CAUIPieceMap
-	if type(assetMap) ~= "table" then assetMap = {}; env.__CAUIPieceMap = assetMap end
-	local autoAssetMap = env.__CAUIPieceMapAuto
-	if type(autoAssetMap) ~= "table" then autoAssetMap = {}; env.__CAUIPieceMapAuto = autoAssetMap end
-	local boundsRight = wrapper.left + wrapper.cellW * 8
-	local boundsBottom = wrapper.top + wrapper.cellH * 8
-	local objects = wrapper.screenObjects or screen:GetDescendants()
-	local staleObjects = (tick() - (wrapper.objectsAt or 0)) > 1.2
-	if staleObjects then
-		if wrapper.screenGuis then
-			local fresh = uiBoard.collectScreenObjects(wrapper.screenGuis)
-			if #fresh > 0 then wrapper.screenObjects, objects, wrapper.objectsAt = fresh, fresh, tick() end
-		else
-			local ok, fresh = pcall(function() return screen:GetDescendants() end)
-			if ok then wrapper.screenObjects, objects, wrapper.objectsAt = fresh, fresh, tick() end
-		end
-	end
-	local candidateByCell = {}
-	local pieceLayerObjects, visualCandidates = 0, 0
-	local function cellKey(row, col) return tostring(row) .. "," .. tostring(col) end
-	for _, obj in ipairs(objects) do
-		if obj:IsA("GuiObject") and uiBoard.isVisibleForWrapper(obj, wrapper) then
-			local flags, path, inPieces, excluded, inShades = uiBoard.pathInfo(obj, wrapper.geometryContainer)
-			local inBoardTree = wrapper.geometryContainer and uiBoard.isDescendantOf(obj, wrapper.geometryContainer)
-			if inPieces then pieceLayerObjects += 1 end
-			-- Ignore background artwork, coordinate labels, highlights and tutorial overlays.
-			-- Piece candidates must belong to the board's Pieces layer; this prevents the
-			-- previous false positives from Floater and File2 coordinate labels.
-			if (inPieces or (inBoardTree and (uiBoard.attr(obj, {"PieceType", "ChessPieceType", "PieceColor", "Side"}) ~= nil))) and not excluded then
-				local p, z = obj.AbsolutePosition, obj.AbsoluteSize
-				local cx, cy = p.X + z.X / 2, p.Y + z.Y / 2
-				local inside = cx >= wrapper.left and cx <= boundsRight and cy >= wrapper.top and cy <= boundsBottom
-				local hasImage, imageValue = false, nil
-				if obj:IsA("ImageLabel") or obj:IsA("ImageButton") then
-					pcall(function() imageValue = obj.Image end)
-					hasImage = type(imageValue) == "string" and imageValue ~= ""
-				end
-				local objText = uiBoard.readText(obj) or ""
-				local compactText = string.lower((objText:gsub("%s+", "")))
-				local hasText = getPieceType(compactText) ~= nil
-					or (inPieces and #compactText == 1 and string.find("pnbrqk", compactText, 1, true) ~= nil)
-					or string.find(objText, "♔", 1, true) ~= nil or string.find(objText, "♕", 1, true) ~= nil
-					or string.find(objText, "♖", 1, true) ~= nil or string.find(objText, "♗", 1, true) ~= nil
-					or string.find(objText, "♘", 1, true) ~= nil or string.find(objText, "♙", 1, true) ~= nil
-					or string.find(objText, "♚", 1, true) ~= nil or string.find(objText, "♛", 1, true) ~= nil
-					or string.find(objText, "♜", 1, true) ~= nil or string.find(objText, "♝", 1, true) ~= nil
-					or string.find(objText, "♞", 1, true) ~= nil or string.find(objText, "♟", 1, true) ~= nil
-				local hasPieceAttr = uiBoard.attr(obj, {"PieceType", "ChessPieceType", "PieceColor", "Side", "Team"}) ~= nil
-				local sizeOK = z.X >= wrapper.cellW * 0.12 and z.Y >= wrapper.cellH * 0.12
-					and z.X <= wrapper.cellW * 2.45 and z.Y <= wrapper.cellH * 2.55
-				if inside and sizeOK and (hasImage or hasText or hasPieceAttr) then
-					local sx = math.floor((cx - wrapper.left) / wrapper.cellW) + 1
-					local sy = math.floor((cy - wrapper.top) / wrapper.cellH) + 1
-					if sx >= 1 and sx <= 8 and sy >= 1 and sy <= 8 then
-						local data = uiBoard.imageData(obj)
-						local rawType, rawSide, asset, joined, txt = uiBoard.pieceInfo(obj, screen, assetMap, nil, inPieces)
-						local transparency = data.transparency or 0
-						if hasImage and transparency < 0.92 then
-							visualCandidates += 1
-							local score = (hasImage and 12 or 0) + (rawType and 45 or 0) + (rawSide and 35 or 0)
-								+ (hasPieceAttr and 20 or 0) + (inPieces and 15 or 0)
-								- (inShades and 12 or 0) - transparency * 18
-							local recCandidate = {obj = obj, row = sy, col = sx, pType = rawType, side = rawSide,
-								asset = asset, data = data, path = joined or path, text = txt, score = score,
-								inPieces = inPieces, inShades = inShades, area = z.X * z.Y}
-							local key = cellKey(sy, sx)
-							candidateByCell[key] = candidateByCell[key] or {}
-							table.insert(candidateByCell[key], recCandidate)
-						end
-				end
-			end
-		end
-	end
-	end
-	-- Select one visual per square before using tint. This excludes decorative layer duplicates
-	-- and gives ImageColor3 clustering only the likely foreground piece sprites.
-	local bestByCell = {}
-	for key, list in pairs(candidateByCell) do
-		for _, candidate in ipairs(list) do
-			local rawType, rawSide = uiBoard.pieceInfo(candidate.obj, screen, assetMap, nil, candidate.inPieces == true)
-			candidate.pType, candidate.side = rawType, rawSide
-			candidate.score = (rawType and 65 or 0) + (rawSide and 45 or 0)
-				+ (candidate.data and candidate.data.assetId and 12 or 0) + (candidate.inShades and -28 or 28)
-				+ math.min(8, candidate.area / math.max(1, wrapper.cellW * wrapper.cellH))
-				- ((candidate.data and candidate.data.transparency or 0) * 18)
-		end
-		table.sort(list, function(a, b) return a.score > b.score end)
-		bestByCell[key] = list[1]
-	end
-	-- A clear pair of tint populations can identify sides. A default-white tint shared
-	-- by every asset is not evidence, so it is deliberately ignored.
-	local tintDark, tintLight = 0, 0
-	local tintMin, tintMax = 1, 0
-	local tintValues = {}
-	for _, candidate in pairs(bestByCell) do
-		local value = candidate.data and candidate.data.brightness
-		if value then
-			tintValues[#tintValues + 1] = value
-			tintMin = math.min(tintMin, value); tintMax = math.max(tintMax, value)
-			if value <= 0.30 then tintDark += 1 elseif value >= 0.78 then tintLight += 1 end
-		end
-	end
-	local tintReliable = tintDark >= 2 and tintLight >= 2 and (tintDark + tintLight) >= math.max(6, #tintValues * 0.55)
-	local function candidateTintSide(candidate)
-		-- ImageColor3 is only a multiplicative tint, not proof of the underlying piece side.
-		-- Require an explicit opt-in before using tint clusters as a side classifier.
-		if env.__CAUIUseTintForSide ~= true then return nil end
-		local brightness = candidate.data and candidate.data.brightness
-		if not tintReliable or not brightness then return nil end
-		if brightness <= 0.30 then return "Black" end
-		if brightness >= 0.78 then return "White" end
-		return nil
-	end
-	-- Safe auto-calibration: only learn an asset-to-piece map when a complete, exact
-	-- initial chess position (all 32 pieces) is visible and coordinate labels confirm
-	-- the board orientation. No IDs are guessed from an arbitrary mid-game position.
-	local calibrationNote = (env.__CAUIAllowOpeningCalibration == true)
-		and "opening-calibration=armed;waiting-for-verified-standard-start"
-		or "opening-calibration=not-armed;enable-only-on-untouched-standard-start"
-	if env.__CAUIAllowOpeningCalibration == true and coords.confirmed then
-		local occupied, correctSquares = 0, true
-		for row = 1, 8 do
-			for col = 1, 8 do
-				local item = bestByCell[cellKey(row, col)]
-				if item then
-					occupied += 1
-					local logicalRow = coords.flipRows and (9 - row) or row
-					local logicalCol = coords.flipCols and (9 - col) or col
-					local expected = (logicalRow == 1 or logicalRow == 8 or logicalRow == 2 or logicalRow == 7)
-					if not expected or item.inShades or not item.data or not item.data.baseKey then correctSquares = false end
-				end
-			end
-		end
-		if occupied == 32 and correctSquares then
-			local expectedBack = {"Rook", "Knight", "Bishop", "Queen", "King", "Bishop", "Knight", "Rook"}
-			local baseTypes, baseConflicts, fullEntries, fullConflicts = {}, {}, {}, {}
-			local exact = true
-			for row = 1, 8 do
-				for col = 1, 8 do
-					local item = bestByCell[cellKey(row, col)]
-					local logicalRow = coords.flipRows and (9 - row) or row
-					local logicalCol = coords.flipCols and (9 - col) or col
-					local expectedType, expectedSide = nil, nil
-					if logicalRow == 1 then expectedType, expectedSide = expectedBack[logicalCol], "White"
-					elseif logicalRow == 2 then expectedType, expectedSide = "Pawn", "White"
-					elseif logicalRow == 7 then expectedType, expectedSide = "Pawn", "Black"
-					elseif logicalRow == 8 then expectedType, expectedSide = expectedBack[logicalCol], "Black" end
-					if expectedType then
-						if not item or not item.data or not item.data.baseKey then exact = false
-					else
-						local baseKey, fullKey = item.data.baseKey, item.data.fullKey
-						if baseTypes[baseKey] and baseTypes[baseKey] ~= expectedType then baseConflicts[baseKey] = true
-					else baseTypes[baseKey] = expectedType end
-						if fullEntries[fullKey] and (fullEntries[fullKey].type ~= expectedType or fullEntries[fullKey].color ~= expectedSide) then fullConflicts[fullKey] = true
-					else fullEntries[fullKey] = {type = expectedType, color = expectedSide, source = "verified-start-position"} end
-					end
-				elseif item then exact = false end
-				end
-			end
-			local learned, fullLearned = 0, 0
-			local pendingBase, pendingFull = {}, {}
-			if exact then
-				for key, value in pairs(baseTypes) do
-					if not baseConflicts[key] then pendingBase[key] = {type = value, source = "verified-start-position"}; learned += 1 end
-				end
-				for key, value in pairs(fullEntries) do
-					if not fullConflicts[key] then pendingFull[key] = value; fullLearned += 1 end
-				end
-				if learned >= 6 and fullLearned >= 12 then
-					local autoMap = env.__CAUIPieceMapAuto
-					if type(autoMap) ~= "table" then autoMap = {}; env.__CAUIPieceMapAuto = autoMap end
-					local compatible = true
-					for key, value in pairs(pendingFull) do
-						local old = autoMap[key]
-						if old and (old.type ~= value.type or old.color ~= value.color) then compatible = false; break end
-					end
-					if compatible then
-						for key, value in pairs(pendingBase) do
-							local old = autoMap[key]
-							if old and old.type ~= value.type then compatible = false; break end
-						end
-					end
-					if compatible then
-						for key, value in pairs(pendingBase) do if autoMap[key] == nil then autoMap[key] = value end end
-						for key, value in pairs(pendingFull) do if autoMap[key] == nil then autoMap[key] = value end end
-						calibrationNote = "opening-calibration=verified;32-pieces;orientation=" .. tostring(coords.source or "labels") .. ";type-signatures=" .. learned .. ";type-side-signatures=" .. fullLearned
-						env.__CAUIAllowOpeningCalibration = false
-						if type(env.__CAUIPieceCalibrationRefresh) == "function" then pcall(env.__CAUIPieceCalibrationRefresh) end
-					else
-						calibrationNote = "opening-calibration=existing-map-conflict;map-not-overwritten"
-					end
-				else
-					calibrationNote = "opening-calibration=not-safe;unique-type-signatures=" .. learned .. ";unique-type-side-signatures=" .. fullLearned .. ";need-12-type-side-signatures;map-not-written"
-				end
-			else
-				calibrationNote = "opening-calibration=position-candidate-but-signature-conflict;map-not-written"
-			end
-		elseif occupied > 0 then
-			calibrationNote = "opening-calibration=not-standard;occupied-cells=" .. occupied
-		end
-	elseif env.__CAUIAllowOpeningCalibration == true then
-		calibrationNote = "opening-calibration=armed-but-coordinate-labels-not-confirmed;map-not-written"
-	end
-	local raw, collisions, unknown, samples, pieceCount = {}, 0, {}, {}, 0
-	for row = 1, 8 do raw[row] = {} end
-	for key, item in pairs(bestByCell) do
-		local tintSide = candidateTintSide(item)
-		local pType, side, asset, joined, txt = uiBoard.pieceInfo(item.obj, screen, assetMap, tintSide, item.inPieces == true)
-		item.pType, item.side = pType, side
-		if pType and side then
-			pieceCount += 1
-			local cur = raw[item.row][item.col]
-			if cur then collisions += 1
-			else raw[item.row][item.col] = {obj = item.obj, name = item.obj.Name, type = pType, color = side, area = item.area} end
-		else
-			local desc = uiBoard.describePieceVisual(item.obj, wrapper) .. "|type=" .. tostring(pType) .. "|side=" .. tostring(side)
-			if #unknown < 24 then unknown[#unknown + 1] = desc end
-			if #samples < 12 then samples[#samples + 1] = desc end
-		end
-	end
-	local unknownTotal = 0
-	for _, item in pairs(bestByCell) do
-		local pType, side = uiBoard.pieceInfo(item.obj, screen, assetMap, candidateTintSide(item), item.inPieces == true)
-		if not (pType and side) then unknownTotal += 1 end
-	end
-	local inventory = {}
-	local piecesRoot, piecesRootClass, piecesRootChildren = nil, "none", 0
-	for _, obj in ipairs(objects) do
-		if obj.Name == "Pieces" and wrapper.geometryContainer
-			and uiBoard.isDescendantOf(obj, wrapper.geometryContainer) then piecesRoot = obj; break end
-	end
-	if piecesRoot then
-		piecesRootClass = piecesRoot.ClassName
-		local okChildren, children = pcall(function() return piecesRoot:GetDescendants() end)
-		if okChildren then piecesRootChildren = #children end
-	end
-	local shadeInventory = {}
-	if piecesRoot then
-		local okPieces, descendants = pcall(function() return piecesRoot:GetDescendants() end)
-		if okPieces then
-			local seenAssets, included = {}, 0
-			-- Report foreground P sprites first; the parallel Shade layer is only a shadow
-			-- and must not consume the diagnostic sample budget.
-			for _, obj in ipairs(descendants) do
-				if (obj:IsA("ImageLabel") or obj:IsA("ImageButton")) and included < 64 then
-					local _, _, inPieces, excluded, inShades = uiBoard.pathInfo(obj, wrapper.geometryContainer)
-					if inPieces and not inShades and not excluded then
-						local detail = uiBoard.describePieceVisual(obj, wrapper)
-						inventory[#inventory + 1] = detail
-						local data = uiBoard.imageData(obj)
-						local key = data.fullKey or data.baseKey or tostring(data.assetId)
-						if key then seenAssets[key] = (seenAssets[key] or 0) + 1 end
-						included += 1
-					end
-				end
-			end
-			local unique = 0
-			for _ in pairs(seenAssets) do unique += 1 end
-			inventory[#inventory + 1] = "foregroundUniqueImageSignatures=" .. unique .. ",foregroundImageObjects=" .. included
-			local shadeIncluded = 0
-			for _, obj in ipairs(descendants) do
-				if shadeIncluded >= 6 then break end
-				if obj:IsA("ImageLabel") or obj:IsA("ImageButton") then
-					local _, _, inPieces, excluded, inShades = uiBoard.pathInfo(obj, wrapper.geometryContainer)
-					if inPieces and inShades and not excluded then
-						shadeInventory[#shadeInventory + 1] = uiBoard.describePieceVisual(obj, wrapper)
-						shadeIncluded += 1
-					end
-				end
-			end
-		end
-	end
-
-	local wSum, bSum, wCnt, bCnt = 0, 0, 0, 0
-	for r = 1, 8 do
-		for c = 1, 8 do
-			local piece = raw[r][c]
-			if piece then
-				if piece.color == "White" then wSum += r; wCnt += 1 else bSum += r; bCnt += 1 end
-			end
-		end
-	end
-	local live = wCnt + bCnt
-	if live < 2 or unknownTotal > 0 then
-		local detail = (#samples > 0) and table.concat(samples, " || ") or "no identifiable piece GUI objects in Pieces layer"
-		local tintReport = "tintSplit=" .. tostring(tintReliable) .. ",dark=" .. tintDark .. ",light=" .. tintLight
-			.. ",min=" .. string.format("%.2f", tintMin) .. ",max=" .. string.format("%.2f", tintMax)
-		lastTableScanReason = "UI board found (grid=" .. tostring(wrapper.foundCells) .. ", mode=" .. tostring(wrapper.geometryMode or "detected-grid")
-			.. ") but piece identity is incomplete: White=" .. wCnt .. ", Black=" .. bCnt .. ", unknown=" .. unknownTotal
-			.. ", visualCandidates=" .. visualCandidates .. ", pieceLayerObjects=" .. pieceLayerObjects
-			.. ", collisions=" .. collisions .. ", " .. tintReport .. ", " .. calibrationNote
-			.. ". Piece samples: " .. detail
-			.. ". Pieces root=" .. piecesRootClass .. ",descendants=" .. piecesRootChildren
-			.. ",manualMappings=" .. tostring((function() local n=0; for _ in pairs(assetMap) do n+=1 end; return n end)())
-			.. ",autoMappings=" .. tostring((function() local n=0; for _ in pairs(autoAssetMap) do n+=1 end; return n end)())
-			.. ". Foreground Pieces inventory: " .. (#inventory > 0 and table.concat(inventory, " || ") or "Pieces root not found or no foreground image descendants")
-			.. ". Shadow-only samples: " .. (#shadeInventory > 0 and table.concat(shadeInventory, " || ") or "none")
-			.. ". Manual mapping format: env.__CAUIPieceMap[assetId]={type='Knight',color='White'}; use only visually confirmed mappings."
-		lastDiscoveryReport = uiBoard.report .. " | active=" .. wrapper.Name .. " | " .. lastTableScanReason
-		return nil
-	end
-	local averageWhite = wCnt > 0 and wSum / wCnt or 2
-	local averageBlack = bCnt > 0 and bSum / bCnt or 7
-	if not coords.confirmed and not rec.userOrientationTouched then
-		rec.flipRows = averageWhite > averageBlack
-		rec.how = "UI orientation guess from piece ranks; coordinate labels incomplete"
-	end
-	-- Resolve logical orientation before building the engine board. Keeping the board
-	-- and the target-square transform in the same coordinate frame is essential.
-	local flipRows = (rec.flipRows ~= rec.userRows)
-	local flipCols = (rec.flipCols ~= rec.userCols)
-	local board = {}
-	for r = 1, 8 do board[r] = {} end
-	local whiteCount, blackCount = 0, 0
-	for r = 1, 8 do
-		for c = 1, 8 do
-			local piece = raw[r][c]
-			if piece then
-				local lr = flipRows and (9 - r) or r
-				local lc = flipCols and (9 - c) or c
-				board[lr][lc] = {obj = piece.obj, name = piece.name, type = piece.type, color = piece.color}
-				if piece.color == "White" then whiteCount += 1 else blackCount += 1 end
-			end
-		end
-	end
-	wrapper.clocks = {White = nil, Black = nil}
-	-- If coordinate labels are missing, use the detected pawn-side orientation only
-	-- as a clock hint; never reverse the logical board because of timer placement.
-	local topClockSide = coords.confirmed and (coords.rankTop == 1 and "White" or "Black")
-		or (rec.flipRows and "Black" or "White")
-	for _, obj in ipairs(objects) do
-		local text = uiBoard.readText(obj)
-		local value = uiBoard.clockValue(text)
-		if value then
-			local p, z = obj.AbsolutePosition, obj.AbsoluteSize
-			local cx, cy = p.X + z.X / 2, p.Y + z.Y / 2
-			if cx >= wrapper.left - wrapper.cellW and cx <= boundsRight + wrapper.cellW then
-				if cy < wrapper.top then wrapper.clocks[topClockSide] = obj
-				elseif cy > boundsBottom then wrapper.clocks[OPP[topClockSide]] = obj end
-			end
-		end
-	end
-	lastTableScanReason = "UI board accepted: " .. wrapper.Name .. "; mode=" .. tostring(wrapper.geometryMode or "detected-grid")
-		.. "; container=" .. tostring(wrapper.geometryContainer and wrapper.geometryContainer.Name or "none")
-		.. "; squares=" .. tostring(wrapper.squaresContainer and wrapper.squaresContainer.ClassName or "tile-grid")
-		.. "; cells=" .. wrapper.foundCells .. "; pieces=" .. live .. "; visuals=" .. visualCandidates .. "; tintSplit=" .. tostring(tintReliable) .. "; calibration=" .. calibrationNote .. "; coordinate labels=" .. tostring(coords.confirmed)
-	lastDiscoveryReport = uiBoard.report .. " | active=" .. wrapper.Name .. " | " .. lastTableScanReason
-	return board, {tiles = tiles, flipRows = flipRows, flipCols = flipCols, deadCount = 0, offBoard = 0,
-		collisions = collisions, collisionDetails = {}, unknownOnBoard = unknown, unknownOff = 0, liveCount = live,
-		whiteCount = whiteCount, blackCount = blackCount, sqDist = math.min(wrapper.cellW, wrapper.cellH),
-		orientRec = rec, uiBoard = true, screenGui = screen, screenGuis = wrapper.screenGuis}
-end
-
-function uiBoard.readClock(wrapper, side)
-	local node = wrapper.clocks and wrapper.clocks[side]
-	local text = node and uiBoard.readText(node)
-	return uiBoard.clockValue(text)
-end
-
-function uiBoard.clearArrow()
-	if uiBoard.arrowGui then pcall(function() uiBoard.arrowGui:Destroy() end); uiBoard.arrowGui = nil end
-end
-
-function uiBoard.showArrow(pieceObj, targetTile, gridInfo)
-	uiBoard.clearArrow()
-	if not pieceObj or not pieceObj:IsA("GuiObject") or not targetTile then return false end
-	local ok, result = pcall(function()
-		local pg = player:FindFirstChildOfClass("PlayerGui") or player:FindFirstChild("PlayerGui")
-		if not pg then return false end
-		local sourcePos, sourceSize = pieceObj.AbsolutePosition, pieceObj.AbsoluteSize
-		local p1 = sourcePos + sourceSize / 2
-		local p2
-		if targetTile.center then
-			p2 = targetTile.center
-		elseif targetTile:IsA("GuiObject") then
-			local targetPos, targetSize = targetTile.AbsolutePosition, targetTile.AbsoluteSize
-			p2 = targetPos + targetSize / 2
-		else
-			return false
-		end
-		local delta = p2 - p1
-		local length = delta.Magnitude
-		if length < 8 then return false end
-		local gui = Instance.new("ScreenGui")
-		gui.Name = "ChessAssistArrowGui"
-		gui.ResetOnSpawn = false
-		gui.DisplayOrder = 100000
-		gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
-		-- Match the ScreenGui that owns the piece sprite; Board and piece layers may
-		-- belong to different ScreenGuis but share AbsolutePosition coordinates.
-		local sourceScreen = uiBoard.getScreenGui(pieceObj) or gridInfo.screenGui
-		pcall(function() gui.ScreenInsets = sourceScreen.ScreenInsets end)
-		pcall(function() gui.SafeAreaCompatibility = sourceScreen.SafeAreaCompatibility end)
-		pcall(function() gui.IgnoreGuiInset = sourceScreen.IgnoreGuiInset end)
-		gui.Parent = pg
-		uiBoard.arrowGui = gui
-		local line = Instance.new("Frame")
-		line.Name = "BestMoveLine"
-		line.AnchorPoint = Vector2.new(0, 0.5)
-		line.Position = UDim2.fromOffset(p1.X, p1.Y)
-		line.Size = UDim2.fromOffset(math.max(0, length - 12), 5)
-		line.Rotation = math.deg(math.atan2(delta.Y, delta.X))
-		line.BackgroundColor3 = Color3.fromRGB(40, 235, 170)
-		line.BackgroundTransparency = 0.12
-		line.BorderSizePixel = 0
-		line.ZIndex = 100
-		line.Parent = gui
-		Instance.new("UICorner", line).CornerRadius = UDim.new(1, 0)
-		local head = Instance.new("TextLabel")
-		head.Name = "BestMoveArrowHead"
-		head.BackgroundTransparency = 1
-		head.Size = UDim2.fromOffset(24, 24)
-		head.AnchorPoint = Vector2.new(0.5, 0.5)
-		head.Position = UDim2.fromOffset(p2.X - delta.Unit.X * 5, p2.Y - delta.Unit.Y * 5)
-		head.Rotation = math.deg(math.atan2(delta.Y, delta.X))
-		head.Text = "➤"
-		head.TextColor3 = Color3.fromRGB(40, 235, 170)
-		head.TextStrokeTransparency = 0.25
-		head.TextSize = 24
-		head.Font = Enum.Font.GothamBlack
-		head.ZIndex = 101
-		head.Parent = gui
-		return true
-	end)
-	if not ok then diag("UI best-move arrow", result); return false end
-	return result == true
 end
 
 local function findActiveChessTable(choice)
-	local mode = env.__CABoardSource or "Physical"
-	if mode == "ScreenUI" then return uiBoard.active(choice, false) end
-	local list = listChessTables(false)
-	if #list > 0 then
-		if choice then
-			for _, e in ipairs(list) do if e.id == choice or e.name == choice then return e.tbl, "manual", #list end end
+	local list = listChessTables()
+	if #list == 0 then return nil end
+	if choice then
+		for _, e in ipairs(list) do
+			if e.name == choice then return e.tbl, "manual", #list end
 		end
-		return list[1].tbl, list[1].seated and "seated" or "nearest compatible board", #list
 	end
-	if mode == "Auto" then return uiBoard.active(choice, false) end
-	return nil, nil, 0
+	return list[1].tbl, list[1].seated and "seated" or "nearest", #list
 end
 
-function uiBoard.readBoardTiles(chessFolder, boardFolderOverride)
-	local boardFolder = boardFolderOverride or findDirectAlias(chessFolder, BOARD_FOLDER_NAMES)
+local function readBoardTiles(chessFolder)
+	local boardFolder = chessFolder:FindFirstChild("Board")
 	if not boardFolder then return nil end
-	local sources = {boardFolder}
-	for _, child in ipairs(boardFolder:GetChildren()) do
-		if isContainer(child) and BOARD_FOLDER_NAMES[normInstanceName(child.Name)] then
-			sources[#sources + 1] = child
-		end
-	end
-	local tiles, count = {}, 0
+
+	local tiles = {}
+	local count = 0
 	for r = 1, 8 do
 		tiles[r] = {}
+		local rFolder = boardFolder:FindFirstChild(tostring(r))
 		for c = 1, 8 do
-			local tileObj
-			for _, source in ipairs(sources) do
-				local rFolder = source:FindFirstChild(tostring(r))
-					or source:FindFirstChild("Row" .. tostring(r))
-					or source:FindFirstChild("Rank" .. tostring(r))
-				tileObj = rFolder and (rFolder:FindFirstChild(tostring(c))
-					or rFolder:FindFirstChild("Tile" .. tostring(c))
-					or rFolder:FindFirstChild("Square" .. tostring(c)))
-				if not tileObj then
-					tileObj = source:FindFirstChild(r .. "_" .. c) or source:FindFirstChild(r .. "." .. c)
-				end
-				local file = string.char(96 + c)
-				if not tileObj then tileObj = source:FindFirstChild(file .. tostring(r)) end
-				if not tileObj then
-					tileObj = source:FindFirstChild("Square_" .. r .. "_" .. c)
-						or source:FindFirstChild("Tile_" .. r .. "_" .. c)
-						or source:FindFirstChild("Square" .. string.upper(file) .. tostring(r))
-						or source:FindFirstChild("Tile" .. string.upper(file) .. tostring(r))
-						or source:FindFirstChild("Square_" .. string.upper(file) .. tostring(r))
-						or source:FindFirstChild("Tile_" .. string.upper(file) .. tostring(r))
-				end
-				if tileObj then break end
+			local tileObj = rFolder and rFolder:FindFirstChild(tostring(c))
+			if not tileObj then
+				tileObj = boardFolder:FindFirstChild(r .. "_" .. c) or boardFolder:FindFirstChild(r .. "." .. c)
 			end
 			if tileObj then
 				local pos = getPartPos(tileObj)
@@ -1876,23 +224,21 @@ function uiBoard.readBoardTiles(chessFolder, boardFolderOverride)
 			end
 		end
 	end
-	if count < 56 then return nil end
+	if count < 32 then return nil end
 	return tiles
 end
 
 local tileCache = {}
-function uiBoard.getTiles(chessFolder, boardFolder)
-	local cacheKey = boardFolder or chessFolder
-	local cached = tileCache[cacheKey]
+local function getTiles(chessFolder)
+	local cached = tileCache[chessFolder]
 	if cached then
 		local a, b = cached[1][1], cached[8][8]
-		if a and b and a.obj and b.obj and a.obj.Parent and b.obj.Parent then return cached end
+		if a and b and a.obj.Parent and b.obj.Parent then return cached end
 	end
-	local t = uiBoard.readBoardTiles(chessFolder, boardFolder)
-	tileCache[cacheKey] = t
+	local t = readBoardTiles(chessFolder)
+	tileCache[chessFolder] = t
 	return t
 end
-
 
 ----------------------------------------------------------------------
 -- قواعد الشطرنج والتحقق من القانونية
@@ -2883,7 +1229,7 @@ local function isStartPosition(board)
 	return true
 end
 
-function uiBoard.buildLogical(raw, fr, fc)
+local function buildLogical(raw, fr, fc)
 	local lb = {}
 	for r = 1, 8 do lb[r] = {} end
 	for r = 1, 8 do
@@ -2895,7 +1241,7 @@ function uiBoard.buildLogical(raw, fr, fc)
 	return lb
 end
 
-function uiBoard.nearestTileDist(tiles, pPos)
+local function nearestTileDist(tiles, pPos)
 	local bestR, bestC, bestD = nil, nil, math.huge
 	for r = 1, 8 do
 		for c = 1, 8 do
@@ -2910,7 +1256,7 @@ function uiBoard.nearestTileDist(tiles, pPos)
 	return bestR, bestC, bestD
 end
 
-function uiBoard.computeTileSpacing(tiles)
+local function computeTileSpacing(tiles)
 	local sum, n = 0, 0
 	for r = 1, 8 do
 		for c = 1, 8 do
@@ -2930,446 +1276,13 @@ function uiBoard.computeTileSpacing(tiles)
 	return (n > 0) and (sum / n) or 1.2
 end
 
-----------------------------------------------------------------------
--- محول فيزيائي احتياطي للطاولات التي لا تستخدم مجلدات White/Black/Board.
--- لا يُفعّل إلا عند ربط اللاعب بمقعد داخل جذر ChessTableset/Chess.
-----------------------------------------------------------------------
-function uiBoard.parseCoordinateTileName(name)
-	local n = normInstanceName(name)
-	n = n:gsub("^square", ""):gsub("^tile", ""):gsub("^cell", "")
-	local file, rank = n:match("^([a-h])([1-8])$")
-	if file and rank then return tonumber(rank), FILE_TO_COL[file] end
-	local r, c = n:match("^([1-8])([1-8])$")
-	if r and c then return tonumber(r), tonumber(c) end
-	return nil
-end
+local function fullBoardScan(tableModel)
+	local chessFolder = tableModel:FindFirstChild("Chess")
+	if not chessFolder then return nil end
+	local tiles = getTiles(chessFolder)
+	if not tiles then return nil end
 
-function uiBoard.buildNamedPhysicalTiles(root)
-	if not root then return nil end
-	local grid, count = {}, 0
-	for r = 1, 8 do grid[r] = {} end
-	local ok, descendants = pcall(function() return root:GetDescendants() end)
-	if not ok then return nil end
-	for _, inst in ipairs(descendants) do
-		if inst:IsA("BasePart") then
-			local r, c = uiBoard.parseCoordinateTileName(inst.Name)
-			if r and c and not grid[r][c] then
-				grid[r][c] = {obj = inst, pos = inst.Position}
-				count += 1
-			end
-		end
-	end
-	if count < 56 then return nil end
-	for r = 1, 8 do for c = 1, 8 do if not grid[r][c] then return nil end end end
-	return grid
-end
-
-function uiBoard.partLooksLikeBoardSurface(part)
-	if not part or not part:IsA("BasePart") then return false end
-	local x, z, y = part.Size.X, part.Size.Z, part.Size.Y
-	-- بعض تجارب Roblox تصغّر رقعة 8x8 إلى 4-7 studs؛ الحجم وحده لا يستبعدها.
-	if x < 4 or z < 4 or y > math.min(x, z) * 0.45 then return false end
-	local ratio = x / math.max(z, 0.001)
-	if ratio < 0.72 or ratio > 1.38 then return false end
-	local n = normInstanceName(part.Name)
-	if string.find(n, "seat", 1, true) or string.find(n, "chair", 1, true) then return false end
-	return true
-end
-
-function uiBoard.getBoardSurface(root, seatPosition)
-	if not root then return nil end
-	local candidates = {}
-	if root:IsA("BasePart") and uiBoard.partLooksLikeBoardSurface(root) then
-		candidates[#candidates + 1] = root
-	end
-	local ok, descendants = pcall(function() return root:GetDescendants() end)
-	if ok then
-		for _, inst in ipairs(descendants) do
-			if inst:IsA("BasePart") and uiBoard.partLooksLikeBoardSurface(inst) then
-				candidates[#candidates + 1] = inst
-			end
-		end
-	end
-	local best, bestScore = nil, -math.huge
-	for _, part in ipairs(candidates) do
-		local n = normInstanceName(part.Name)
-		local nameScore = (string.find(n, "chessboard", 1, true) and 100)
-			or (string.find(n, "board", 1, true) and 70)
-			or (string.find(n, "surface", 1, true) and 30) or 0
-		local areaScore = math.min(part.Size.X, part.Size.Z)
-		local dist = seatPosition and (part.Position - seatPosition).Magnitude or 0
-		if not seatPosition or dist <= 55 then
-			local score = nameScore + math.min(areaScore, 40) * 0.35 - dist * 3.0
-			if score > bestScore then best, bestScore = part, score end
-		end
-	end
-	return best
-end
-
-function uiBoard.buildSyntheticTiles(surface)
-	if not surface or not uiBoard.partLooksLikeBoardSurface(surface) then return nil end
-	local grid = {}
-	for r = 1, 8 do
-		grid[r] = {}
-		for c = 1, 8 do
-			local x = -surface.Size.X * 0.5 + ((c - 0.5) * surface.Size.X / 8)
-			local z = -surface.Size.Z * 0.5 + ((r - 0.5) * surface.Size.Z / 8)
-			local pos = surface.CFrame:PointToWorldSpace(Vector3.new(x, surface.Size.Y * 0.5 + 0.03, z))
-			grid[r][c] = {obj = surface, pos = pos}
-		end
-	end
-	return grid
-end
-
-function uiBoard.findBoardContainer(root)
-	if not root then return nil end
-	local rn = normInstanceName(root.Name)
-	if string.find(rn, "chessboard", 1, true) or rn == "board" or string.find(rn, "boardmodel", 1, true) then return root end
-	local ok, descendants = pcall(function() return root:GetDescendants() end)
-	if not ok then return root end
-	local best, bestScore = nil, -math.huge
-	for _, inst in ipairs(descendants) do
-		if isContainer(inst) then
-			local n = normInstanceName(inst.Name)
-			local score = (string.find(n, "chessboard", 1, true) and 100) or (string.find(n, "board", 1, true) and 70) or 0
-			if score > bestScore then best, bestScore = inst, score end
-		end
-	end
-	return best
-end
-
-function uiBoard.buildGeometryPhysicalTiles(root, seatPosition)
-	if not root then return nil end
-	local frame
-	local okFrame, frameValue = pcall(function()
-		if root:IsA("Model") then return root:GetPivot() end
-		if root:IsA("BasePart") then return root.CFrame end
-		return CFrame.new(seatPosition or Vector3.zero)
-	end)
-	if okFrame then frame = frameValue else frame = CFrame.new(seatPosition or Vector3.zero) end
-	local ok, descendants = pcall(function() return root:GetDescendants() end)
-	if not ok then return nil end
-	local candidates = {}
-	for _, inst in ipairs(descendants) do
-		if inst:IsA("BasePart") then
-			local sx, sz, sy = inst.Size.X, inst.Size.Z, inst.Size.Y
-			local small = math.min(sx, sz)
-			local ratio = sx / math.max(sz, 0.001)
-			if small >= 0.25 and small <= 4.5 and sy <= small * 0.5 and ratio >= 0.65 and ratio <= 1.5 then
-				if not seatPosition or (inst.Position - seatPosition).Magnitude <= 55 then
-					local lp = frame:PointToObjectSpace(inst.Position)
-					candidates[#candidates + 1] = {obj = inst, x = lp.X, y = lp.Y, z = lp.Z}
-				end
-			end
-		end
-	end
-	if #candidates < 48 then return nil end
-	local bestLayer, bestCount = nil, 0
-	for _, a in ipairs(candidates) do
-		local layer = {}
-		for _, b in ipairs(candidates) do if math.abs(b.y - a.y) <= 0.22 then layer[#layer + 1] = b end end
-		if #layer > bestCount then bestLayer, bestCount = layer, #layer end
-	end
-	if not bestLayer or bestCount < 48 then return nil end
-	local function centers(key)
-		local values = {}
-		for _, item in ipairs(bestLayer) do values[#values + 1] = item[key] end
-		table.sort(values)
-		local groups = {}
-		for _, value in ipairs(values) do
-			if #groups == 0 or math.abs(value - groups[#groups].mean) > 0.06 then
-				groups[#groups + 1] = {sum = value, count = 1, mean = value}
-			else
-				local g = groups[#groups]; g.sum += value; g.count += 1; g.mean = g.sum / g.count
-			end
-		end
-		-- مراكز مربعات الرقعة تتكرر عادةً ثماني مرات لكل محور؛ تجاهل مراكز القطع/الزينة المنفردة.
-		local out = {}
-		for _, g in ipairs(groups) do
-			if g.count >= 4 then out[#out + 1] = g.mean end
-		end
-		return out
-	end
-	local xs, zs = centers("x"), centers("z")
-	if #xs ~= 8 or #zs ~= 8 then return nil end
-	local xStep, zStep = math.abs(xs[2] - xs[1]), math.abs(zs[2] - zs[1])
-	if xStep < 0.2 or zStep < 0.2 then return nil end
-	local grid, used = {}, {}
-	for r = 1, 8 do grid[r] = {} end
-	for _, item in ipairs(bestLayer) do
-		local ci, ri, dx, dz = nil, nil, math.huge, math.huge
-		for i, x in ipairs(xs) do local d = math.abs(item.x - x); if d < dx then ci, dx = i, d end end
-		for i, z in ipairs(zs) do local d = math.abs(item.z - z); if d < dz then ri, dz = i, d end end
-		local key = tostring(ri) .. ":" .. tostring(ci)
-		if ci and ri and dx <= xStep * 0.28 and dz <= zStep * 0.28 and not used[key] then
-			used[key] = true; grid[ri][ci] = {obj = item.obj, pos = item.obj.Position}
-		end
-	end
-	local count = 0; for r = 1, 8 do for c = 1, 8 do if grid[r][c] then count += 1 end end end
-	if count < 56 then return nil end
-	return grid
-end
-
-function uiBoard.sideFromText(value)
-	local raw = string.lower(tostring(value or ""))
-	local code = raw:match("^([wb])[pnbrqk]$")
-	if code == "w" then return "White" elseif code == "b" then return "Black" end
-	local n = normInstanceName(value)
-	if string.find(n, "white", 1, true) or string.find(n, "light", 1, true) then return "White" end
-	if string.find(n, "black", 1, true) or string.find(n, "dark", 1, true) then return "Black" end
-	if n:sub(1, 1) == "w" and getPieceType(n) then return "White" end
-	if n:sub(1, 1) == "b" and getPieceType(n) then return "Black" end
-	return nil
-end
-
-function uiBoard.sideFromObjectColor(obj)
-	local parts = {}
-	if obj:IsA("BasePart") then
-		parts[1] = obj
-	elseif obj:IsA("Model") then
-		local ok, descendants = pcall(function() return obj:GetDescendants() end)
-		if ok then
-			for _, d in ipairs(descendants) do
-				if d:IsA("BasePart") and d.Transparency < 0.8 then parts[#parts + 1] = d end
-				if #parts >= 12 then break end
-			end
-		end
-	end
-	if #parts == 0 then return nil end
-	local total, n = 0, 0
-	for _, part in ipairs(parts) do
-		local color = part.Color
-		local hi = math.max(color.R, color.G, color.B)
-		local lo = math.min(color.R, color.G, color.B)
-		if (hi - lo) <= 0.28 then
-			total += 0.2126 * color.R + 0.7152 * color.G + 0.0722 * color.B
-			n += 1
-		end
-	end
-	if n == 0 then return nil end
-	local lum = total / n
-	if lum >= 0.76 then return "White" end
-	if lum <= 0.18 then return "Black" end
-	return nil
-end
-
-function uiBoard.getSpatialPieceType(obj)
-	local t = getPieceType(obj.Name)
-	if t then return t end
-	local attrs = {"ChessPieceType", "PieceType", "Piece", "Type"}
-	for _, attr in ipairs(attrs) do
-		local value
-		pcall(function() value = obj:GetAttribute(attr) end)
-		if value ~= nil then
-			local raw = string.lower(tostring(value))
-			local byLetter = {p = "Pawn", n = "Knight", b = "Bishop", r = "Rook", q = "Queen", k = "King"}
-			t = byLetter[raw] or getPieceType(raw)
-			if t then return t end
-		end
-	end
-	return nil
-end
-
-function uiBoard.getSpatialPieceSide(obj, tableRoot)
-	local cur = obj
-	while cur and cur ~= tableRoot do
-		local side = uiBoard.sideFromText(cur.Name)
-		if side then return side end
-		for _, attr in ipairs({"Side", "Team", "PieceColor", "ChessSide"}) do
-			local value
-			pcall(function() value = cur:GetAttribute(attr) end)
-			side = uiBoard.sideFromText(value)
-			if side then return side end
-		end
-		cur = cur.Parent
-	end
-	return uiBoard.sideFromObjectColor(obj)
-end
-
-function uiBoard.isUnderNamedSeat(obj)
-	local cur = obj
-	while cur and cur ~= workspace do
-		local n = normInstanceName(cur.Name)
-		if string.find(n, "chair", 1, true) or string.find(n, "seat", 1, true) then return true end
-		cur = cur.Parent
-	end
-	return false
-end
-
-function uiBoard.collectSpatialPieceRecords(tableRoot, tiles)
-	local records, seen = {}, {}
-	local tileSpacing = uiBoard.computeTileSpacing(tiles)
-	local maxSnap = tileSpacing * 0.62
-	local function considerObject(inst)
-		if not inst or not (inst:IsA("Model") or inst:IsA("BasePart")) then return end
-		local pType = uiBoard.getSpatialPieceType(inst)
-		if not pType then return end
-		local obj, parent = inst, inst.Parent
-		while parent and parent ~= workspace do
-			if parent:IsA("Model") and uiBoard.getSpatialPieceType(parent) then obj = parent end
-			if parent == tableRoot then break end
-			parent = parent.Parent
-		end
-		if seen[obj] then return end
-		seen[obj] = true
-		local pos = getPartPos(obj)
-		if pos then
-			local _, _, dist = uiBoard.nearestTileDist(tiles, pos)
-			if dist and dist <= maxSnap then
-				local side = uiBoard.getSpatialPieceSide(obj, tableRoot)
-				records[#records + 1] = {obj = obj, type = uiBoard.getSpatialPieceType(obj) or pType, side = side}
-			end
-		end
-	end
-	local function scanRoot(scanRoot)
-		if not scanRoot then return end
-		local okScan, descendants = pcall(function() return scanRoot:GetDescendants() end)
-		if not okScan then return end
-		local scanLimit = math.min(#descendants, 6000)
-		for index = 1, scanLimit do considerObject(descendants[index]) end
-	end
-	local function countSides()
-		local w, b = 0, 0
-		for _, rec in ipairs(records) do
-			if rec.side == "White" then w += 1 elseif rec.side == "Black" then b += 1 end
-		end
-		return w, b
-	end
-	local function scanNearbyParts()
-		-- بحث مكاني محدود حول اللوحة بدلاً من GetDescendants على Workspace بالكامل.
-		local center, total = Vector3.zero, 0
-		for r = 1, 8 do
-			for c = 1, 8 do
-				local tile = tiles[r] and tiles[r][c]
-				if tile and tile.pos then center += tile.pos; total += 1 end
-			end
-		end
-		if total < 56 then return end
-		center = center / total
-		local radius = math.max(8, tileSpacing * 6.2 + 2)
-		local okNearby, nearbyParts = pcall(function()
-			local params = OverlapParams.new()
-			params.FilterType = Enum.RaycastFilterType.Exclude
-			params.FilterDescendantsInstances = {player.Character}
-			params.MaxParts = 1200
-			return workspace:GetPartBoundsInRadius(center, radius, params)
-		end)
-		if okNearby and type(nearbyParts) == "table" then
-			for _, part in ipairs(nearbyParts) do considerObject(part) end
-		end
-	end
-
-	scanRoot(tableRoot)
-	local localWhite, localBlack = countSides()
-	if localWhite == 0 or localBlack == 0 then
-		scanNearbyParts()
-		localWhite, localBlack = countSides()
-	end
-	-- احتياط أخير داخل مجلد الأب فقط، وبحد 6000 عنصر. لا نفحص Workspace كاملاً بشكل دوري.
-	if (localWhite == 0 or localBlack == 0) and tableRoot.Parent and tableRoot.Parent ~= workspace then
-		scanRoot(tableRoot.Parent)
-	end
-	return records
-end
-
-function uiBoard.buildPhysicalTableAdapter(tableRoot)
-	if not isContainer(tableRoot) then return nil end
-	local char = player.Character
-	local hum = char and char:FindFirstChildWhichIsA("Humanoid")
-	local seat = hum and hum.SeatPart
-	local seatPos = seat and seat.Position or nil
-	local boardRoot = uiBoard.findBoardContainer(tableRoot) or tableRoot
-	local namedTiles = uiBoard.buildNamedPhysicalTiles(boardRoot) or uiBoard.buildNamedPhysicalTiles(tableRoot)
-	local geometryTiles = uiBoard.buildGeometryPhysicalTiles(boardRoot, seatPos) or uiBoard.buildGeometryPhysicalTiles(tableRoot, seatPos)
-	local surface = uiBoard.getBoardSurface(boardRoot, seatPos) or uiBoard.getBoardSurface(tableRoot, seatPos)
-	local parentScope = tableRoot.Parent
-	if not namedTiles and not geometryTiles and not surface and parentScope and parentScope ~= workspace then
-		local nearbyBoardRoot = uiBoard.findBoardContainer(parentScope)
-		if nearbyBoardRoot then
-			namedTiles = uiBoard.buildNamedPhysicalTiles(nearbyBoardRoot)
-			geometryTiles = uiBoard.buildGeometryPhysicalTiles(nearbyBoardRoot, seatPos)
-			surface = uiBoard.getBoardSurface(nearbyBoardRoot, seatPos)
-		else
-			-- لا نمزج أسماء مربعات عدة طاولات من المجلد الأب؛ نختار فقط سطحاً قريباً من المقعد.
-			surface = uiBoard.getBoardSurface(parentScope, seatPos)
-		end
-	end
-	local tiles = namedTiles or geometryTiles or uiBoard.buildSyntheticTiles(surface)
-	if not tiles then
-		local childNames, surfaceSamples = {}, {}
-		for _, ch in ipairs(tableRoot:GetChildren()) do
-			if #childNames >= 16 then break end
-			childNames[#childNames + 1] = ch.Name .. "[" .. ch.ClassName .. "]"
-		end
-		local okDesc, descendants = pcall(function() return tableRoot:GetDescendants() end)
-		if okDesc then
-			for _, inst in ipairs(descendants) do
-				if inst:IsA("BasePart") and (#surfaceSamples < 8) then
-					local n = normInstanceName(inst.Name)
-					if uiBoard.partLooksLikeBoardSurface(inst) or string.find(n, "board", 1, true) or string.find(n, "tile", 1, true) or string.find(n, "square", 1, true) then
-						surfaceSamples[#surfaceSamples + 1] = inst.Name .. "(" .. string.format("%.1fx%.1fx%.1f", inst.Size.X, inst.Size.Y, inst.Size.Z) .. ")"
-					end
-				end
-			end
-		end
-		lastTableScanReason = "تم ربط المقعد بجذر " .. tableRoot.Name .. " لكن تعذر بناء شبكة 8x8. Children=" .. table.concat(childNames, ",") .. " | BoardPartSamples=" .. table.concat(surfaceSamples, ",")
-		return nil
-	end
-	local pieceScope = tableRoot
-	local records = uiBoard.collectSpatialPieceRecords(pieceScope, tiles)
-	local white, black = 0, 0
-	for _, rec in ipairs(records) do if rec.side == "White" then white += 1 elseif rec.side == "Black" then black += 1 end end
-	if white < 1 or black < 1 then
-		local samples = {}
-		for _, rec in ipairs(records) do
-			if #samples >= 10 then break end
-			samples[#samples + 1] = tostring(rec.obj and rec.obj.Name or "?") .. ":" .. tostring(rec.type or "?") .. "/" .. tostring(rec.side or "side?")
-		end
-		lastTableScanReason = "تم العثور على الرقعة، لكن تصنيف القطع غير مكتمل: White=" .. white .. ", Black=" .. black .. ". PieceSamples=" .. table.concat(samples, ",") .. ". يلزم أسماء/سمات قطع أو ألوان واضحة."
-		return nil
-	end
-	lastTableScanReason = "Physical adapter: root=" .. tableRoot:GetFullName() .. ", board=" .. (surface and surface:GetFullName() or "named/geometric 8x8 grid") .. ", tiles=8x8, pieces=" .. #records .. ", white=" .. white .. ", black=" .. black .. ", sourceScope=" .. pieceScope:GetFullName()
-	return {mode = "physical", searchRoot = tableRoot, tableRoot = tableRoot, chessFolder = tableRoot,
-		boardFolder = surface or boardRoot, tiles = tiles, spatialPieces = records, pieceRefreshAt = tick(), pieceScope = pieceScope}
-end
-
-function uiBoard.fullBoardScan(tableModel)
-	if type(tableModel) == "table" and tableModel.__caUIBoard then return uiBoard.scan(tableModel) end
-	local adapter = tableAdapterCache[tableModel]
-	local adapterValid = false
-	if adapter and adapter.mode == "physical" then
-		adapterValid = adapter.searchRoot == tableModel and tableModel.Parent ~= nil
-		if adapterValid and adapter.tiles then
-			for _, rc in ipairs({{1, 1}, {8, 8}}) do
-				local cell = adapter.tiles[rc[1]] and adapter.tiles[rc[1]][rc[2]]
-				if not cell or not cell.obj or not cell.obj.Parent then adapterValid = false; break end
-			end
-		end
-	elseif adapter and adapter.boardFolder and adapter.boardFolder.Parent ~= nil then
-		local okInside, inside = pcall(function() return adapter.boardFolder:IsDescendantOf(tableModel) end)
-		adapterValid = okInside and inside == true
-	end
-	if not adapterValid then
-		adapter = resolveTableAdapter(tableModel)
-		if not adapter then adapter = uiBoard.buildPhysicalTableAdapter(tableModel) end
-		if adapter then tableAdapterCache[tableModel] = adapter end
-	elseif adapter.mode == "physical" and (not adapter.tiles or not adapter.spatialPieces) then
-		adapter = uiBoard.buildPhysicalTableAdapter(tableModel)
-		if adapter then tableAdapterCache[tableModel] = adapter end
-	end
-	if not adapter then
-		if lastTableScanReason == "" then lastTableScanReason = "تم العثور على مرشح، لكن لم تُعرف بنية اللوحة والقطع." end
-		return nil
-	end
-	local chessFolder = adapter.chessFolder
-	local tiles = (adapter.mode == "physical") and adapter.tiles or uiBoard.getTiles(chessFolder, adapter.boardFolder)
-	if not tiles then
-		lastTableScanReason = "تم العثور على مرشح اللوحة، لكن تعذر تحديد خاناتها الثماني والستين بطريقة موثوقة."
-		return nil
-	end
-	lastTableScanReason = ""
-
-	local sqDist = uiBoard.computeTileSpacing(tiles)
+	local sqDist = computeTileSpacing(tiles)
 	local maxSnap = sqDist * 0.62
 
 	local raw = {}
@@ -3378,63 +1291,17 @@ function uiBoard.fullBoardScan(tableModel)
 	local collisionDetails = {}
 	local unknownOnBoard, unknownOff = {}, 0
 
-	if adapter.mode == "physical" then
-		-- حدّث قائمة القطع على فترات متباعدة لتلتقط الترقية/إعادة إنشاء القطع دون مسح Workspace كل إطار.
-		if not adapter.pieceRefreshAt or tick() - adapter.pieceRefreshAt >= 2.0 then
-			local refreshed = uiBoard.collectSpatialPieceRecords(adapter.pieceScope or tableModel, tiles)
-			if #refreshed > 0 then adapter.spatialPieces = refreshed end
-			adapter.pieceRefreshAt = tick()
-		end
-		for _, recPiece in ipairs(adapter.spatialPieces or {}) do
-			local pieceObj = recPiece.obj
-			if pieceObj and pieceObj.Parent and not isPieceDead(pieceObj) then
-				local pType = uiBoard.getSpatialPieceType(pieceObj) or recPiece.type
-				local side = uiBoard.getSpatialPieceSide(pieceObj, tableModel) or recPiece.side
-				local pPos = getPartPos(pieceObj)
-				if pType and side and pPos then
-					local bestR, bestC, bestD = uiBoard.nearestTileDist(tiles, pPos)
-					if bestR and bestD <= maxSnap then
-						local cur = raw[bestR][bestC]
-						if cur then
-							collisions += 1
-							collisionDetails[#collisionDetails + 1] = sqName(bestR, bestC) .. ": " .. tostring(cur.name) .. " + " .. tostring(pieceObj.Name)
-						end
-						if not cur or bestD < cur._dist then
-							raw[bestR][bestC] = {obj = pieceObj, name = pieceObj.Name, type = pType,
-							color = side, pos = pPos, _dist = bestD}
-						end
-					else
-						offBoard += 1
-					end
-				elseif pPos then
-					local _, _, nearest = uiBoard.nearestTileDist(tiles, pPos)
-					if nearest <= maxSnap then unknownOnBoard[#unknownOnBoard + 1] = tostring(pieceObj.Name) .. " (unknown type/side)" end
-				end
-			end
-		end
-	else
 	for _, side in ipairs({"White", "Black"}) do
-		local sideFolder = (side == "White") and adapter.whiteFolder or adapter.blackFolder
+		local sideFolder = chessFolder:FindFirstChild(side)
 		if sideFolder then
-			local pieceRoots = {sideFolder}
-			for _, nested in ipairs(sideFolder:GetChildren()) do
-				local nestedName = normInstanceName(nested.Name)
-				if isContainer(nested) and (nestedName == "pieces" or nestedName == "figures" or nestedName == "chesspieces") then
-					pieceRoots[#pieceRoots + 1] = nested
-				end
-			end
-			local seenPieceObjects = {}
-			for _, pieceRoot in ipairs(pieceRoots) do
-			for _, pieceObj in ipairs(pieceRoot:GetChildren()) do
-			if not seenPieceObjects[pieceObj] then
-			seenPieceObjects[pieceObj] = true
+			for _, pieceObj in ipairs(sideFolder:GetChildren()) do
 				local pType = getPieceType(pieceObj.Name)
 				local pPos = getPartPos(pieceObj)
 				if pType and pPos then
 					if isPieceDead(pieceObj) then
 						deadCount += 1
 					else
-						local bestR, bestC, bestD = uiBoard.nearestTileDist(tiles, pPos)
+						local bestR, bestC, bestD = nearestTileDist(tiles, pPos)
 						if bestR and bestD <= maxSnap then
 							local cur = raw[bestR][bestC]
 							if cur then
@@ -3450,7 +1317,7 @@ function uiBoard.fullBoardScan(tableModel)
 						end
 					end
 				elseif pPos and (pieceObj:IsA("BasePart") or pieceObj:IsA("Model")) and not isPieceDead(pieceObj) then
-					local _, _, nearest = uiBoard.nearestTileDist(tiles, pPos)
+					local _, _, nearest = nearestTileDist(tiles, pPos)
 					if nearest <= maxSnap then
 						unknownOnBoard[#unknownOnBoard + 1] = side .. "/" .. pieceObj.Name
 					else
@@ -3458,11 +1325,8 @@ function uiBoard.fullBoardScan(tableModel)
 					end
 				end
 			end
-			end
-			end
 		end
 	end
-	end -- adapter.mode ~= "physical"
 
 	local wSum, wCnt, bSum, bCnt = 0, 0, 0, 0
 	for r = 1, 8 do
@@ -3474,36 +1338,27 @@ function uiBoard.fullBoardScan(tableModel)
 		end
 	end
 	local live = wCnt + bCnt
-	if live < 2 then
-		lastTableScanReason = "تمت قراءة الخانات لكن لم تُكتشف قطعتان شطرنج معروفتان على الأقل ضمن مجلدي اللونين."
-		return nil
-	end
+	if live < 2 then return nil end
 
-	local orientKey = tableStableKey(tableModel)
-	local rec = orientStore[orientKey]
-	if not rec then
-		-- ترحيل إعداد اتجاه محفوظ من الإصدارات التي كانت تستخدم اسم الطاولة فقط.
-		rec = orientStore[tableModel.Name]
-		if rec then orientStore[orientKey] = rec end
-	end
+	local rec = orientStore[tableModel.Name]
 	local wAvg = (wCnt > 0) and (wSum / wCnt) or 2
 	local bAvg = (bCnt > 0) and (bSum / bCnt) or 7
 	local matches = {}
 	if live == 32 then
 		for _, fr in ipairs({false, true}) do
 			for _, fc in ipairs({false, true}) do
-				if isStartPosition(uiBoard.buildLogical(raw, fr, fc)) then matches[#matches + 1] = {fr, fc} end
+				if isStartPosition(buildLogical(raw, fr, fc)) then matches[#matches + 1] = {fr, fc} end
 			end
 		end
 	end
 	if #matches == 1 then
 		rec = {flipRows = matches[1][1], flipCols = matches[1][2], userRows = false, userCols = false,
 			confirmed = true, how = "standard start position (full 32-piece match)"}
-		orientStore[orientKey] = rec
+		orientStore[tableModel.Name] = rec
 	elseif not rec then
 		rec = {flipRows = wAvg > bAvg, flipCols = false, userRows = false, userCols = false,
 			confirmed = false, how = "UNCONFIRMED guess (rows from piece average, columns unknown)"}
-		orientStore[orientKey] = rec
+		orientStore[tableModel.Name] = rec
 	end
 	local flipRows = (rec.flipRows ~= rec.userRows)
 	local flipCols = (rec.flipCols ~= rec.userCols)
@@ -3535,7 +1390,7 @@ local function logicalToRealTile(r, c, info)
 	local realR = info.flipRows and (9 - r) or r
 	local realC = info.flipCols and (9 - c) or c
 	local entry = info.tiles[realR] and info.tiles[realR][realC]
-	return entry and entry.obj or nil, entry and entry.pos or nil, entry
+	return entry and entry.obj or nil, entry and entry.pos or nil
 end
 
 local highlightFolder = workspace:FindFirstChild("ChessHintVisuals")
@@ -3546,13 +1401,6 @@ highlightFolder.Parent = workspace
 
 local function showVisualHint(pieceObj, gridInfo, r2, c2)
 	highlightFolder:ClearAllChildren()
-	if gridInfo and gridInfo.uiBoard then
-		local _, _, tileEntry = logicalToRealTile(r2, c2, gridInfo)
-		if tileEntry then uiBoard.showArrow(pieceObj, tileEntry, gridInfo) else uiBoard.clearArrow() end
-		return
-	else
-		uiBoard.clearArrow()
-	end
 	if pieceObj and not isPieceDead(pieceObj) then
 		local hl = Instance.new("Highlight")
 		hl.FillColor = Color3.fromRGB(0, 255, 140)
@@ -3591,11 +1439,8 @@ end
 local function stableScan(tbl)
 	local prevSig
 	for _ = 1, 8 do
-		local board, grid = uiBoard.fullBoardScan(tbl)
-		if not board then
-			local reason = (lastTableScanReason ~= "") and lastTableScanReason or "تعذّر مسح الرقعة."
-			return nil, nil, reason .. " | " .. lastDiscoveryReport
-		end
+		local board, grid = fullBoardScan(tbl)
+		if not board then return nil, nil, "تعذّر مسح الرقعة (Board/القطع غير مقروءة)" end
 		local unknown = table.clone(grid.unknownOnBoard or {})
 		table.sort(unknown)
 		local sig = boardSig(board)
@@ -3783,7 +1628,6 @@ local function findPath(root, names)
 end
 
 local function readClock(tbl, side)
-	if type(tbl) == "table" and tbl.__caUIBoard then return uiBoard.readClock(tbl, side) end
 	local node = findPath(tbl, {"Clock", "TableClock", side .. "Screen", "Display", "Time"})
 	if not node then return nil end
 	if node:IsA("NumberValue") or node:IsA("IntValue") then return node.Value end
@@ -4415,8 +2259,6 @@ end
 ----------------------------------------------------------------------
 -- الواجهة (مناسبة للمس على iPhone - ChessAssist Final)
 ----------------------------------------------------------------------
--- Keep the UI/runtime locals in their own lexical scope to stay below Luau's 200-local chunk limit.
-do
 local uiRefs = {}
 local appState = {}
 uiRefs.COL = {
@@ -4449,9 +2291,6 @@ appState.autoSide = env.__CAAutoSide or uiRefs.savedUI.autoSide or ((env.__CATur
 if appState.autoSide ~= "Auto" and appState.autoSide ~= "White" and appState.autoSide ~= "Black" then appState.autoSide = "Auto" end
 appState.speedMode = (uiRefs.savedUI.speedMode == "fast") and "fast" or "deep"
 appState.tableChoice = (type(uiRefs.savedUI.tableChoice) == "string" and uiRefs.savedUI.tableChoice ~= "") and uiRefs.savedUI.tableChoice or nil
-appState.boardSource = uiRefs.savedUI.boardSource or env.__CABoardSource or "Physical"
-if appState.boardSource ~= "Physical" and appState.boardSource ~= "ScreenUI" and appState.boardSource ~= "Auto" then appState.boardSource = "Physical" end
-env.__CABoardSource = appState.boardSource
 appState.castleOn = type(uiRefs.savedUI.castleOn) == "table" and {
 	K = uiRefs.savedUI.castleOn.K == true, Q = uiRefs.savedUI.castleOn.Q == true,
 	k = uiRefs.savedUI.castleOn.k == true, q = uiRefs.savedUI.castleOn.q == true,
@@ -4467,8 +2306,6 @@ local function saveUIPrefs()
 	uiRefs.savedUI.autoSide = appState.autoSide
 	uiRefs.savedUI.speedMode = appState.speedMode
 	uiRefs.savedUI.tableChoice = appState.tableChoice
-	uiRefs.savedUI.boardSource = appState.boardSource
-	env.__CABoardSource = appState.boardSource
 	uiRefs.savedUI.castleOn = {K = appState.castleOn.K, Q = appState.castleOn.Q, k = appState.castleOn.k, q = appState.castleOn.q}
 	uiRefs.savedUI.castleTouched = appState.castleTouched
 	uiRefs.savedUI.epState = appState.epState
@@ -4696,9 +2533,6 @@ uiRefs.epBtn = addButton(content, UDim2.new(1, 0, 0, 32), nil, uiRefs.UI.inactiv
 uiRefs.resetRightsBtn = addButton(content, UDim2.new(1, 0, 0, 30), nil, uiRefs.UI.panel2, uiRefs.UI.text, "إعادة التبييت وEn passant للتلقائي", nextOrder())
 uiRefs.flipBtn = addButton(content, UDim2.new(1, 0, 0, 32), nil, uiRefs.UI.panel2, uiRefs.UI.text, "قلب اتجاه الرقعة: تلقائي", nextOrder())
 uiRefs.confirmBtn = addButton(content, UDim2.new(1, 0, 0, 32), nil, uiRefs.UI.panel2, uiRefs.UI.text, "تأكيد اتجاه الرقعة", nextOrder())
-uiRefs.boardSourceBtn = addButton(content, UDim2.new(1, 0, 0, 32), nil, uiRefs.UI.selected, uiRefs.UI.text, "مصدر الرقعة: الطاولة ثلاثية الأبعاد", nextOrder())
-uiRefs.pieceCalibrationBtn = addButton(content, UDim2.new(1, 0, 0, 32), nil, uiRefs.UI.inactive, uiRefs.UI.text,
-	"تعلم صور القطع · متوقف", nextOrder())
 uiRefs.copyFenBtn, uiRefs.copyBtn = addRow2("نسخ FEN", "نسخ التقرير", uiRefs.UI.blue, uiRefs.UI.blue)
 uiRefs.boardTitleLabel = addLabel(20, 10, uiRefs.UI.muted, "اللوحة المقروءة · الأبيض أسفل", false)
 uiRefs.boardLabel = addLabel(112, 12, uiRefs.UI.text, "", true)
@@ -4779,8 +2613,8 @@ uiRefs.moveItems(uiRefs.actionPanel, {uiRefs.analyzeBtn, uiRefs.autoScanBtn, uiR
 	{[uiRefs.analyzeBtn] = 33, [uiRefs.autoScanBtn] = 31, [uiRefs.speedBtn] = 31, [uiRefs.stopRow] = 33, [uiRefs.turnBtn] = 31, [uiRefs.autoSideBtn] = 31, [uiRefs.tableBtn] = 31})
 uiRefs.copyRow = uiRefs.copyFenBtn.Parent
 uiRefs.moveItems(uiRefs.positionPanel,
-	{uiRefs.boardSourceBtn, uiRefs.pieceCalibrationBtn, uiRefs.castleTitleLabel, uiRefs.castleRow, uiRefs.epBtn, uiRefs.resetRightsBtn, uiRefs.flipBtn, uiRefs.confirmBtn, uiRefs.copyRow},
-	{[uiRefs.boardSourceBtn] = 31, [uiRefs.pieceCalibrationBtn] = 31, [uiRefs.castleTitleLabel] = 20, [uiRefs.castleRow] = 31, [uiRefs.epBtn] = 31, [uiRefs.resetRightsBtn] = 29, [uiRefs.flipBtn] = 31, [uiRefs.confirmBtn] = 31, [uiRefs.copyRow] = 33})
+	{uiRefs.castleTitleLabel, uiRefs.castleRow, uiRefs.epBtn, uiRefs.resetRightsBtn, uiRefs.flipBtn, uiRefs.confirmBtn, uiRefs.copyRow},
+	{[uiRefs.castleTitleLabel] = 20, [uiRefs.castleRow] = 31, [uiRefs.epBtn] = 31, [uiRefs.resetRightsBtn] = 29, [uiRefs.flipBtn] = 31, [uiRefs.confirmBtn] = 31, [uiRefs.copyRow] = 33})
 
 local function selectTab(key, shouldSave)
 	appState.selectedTab = (key == "actions" or key == "settings") and key or "status"
@@ -4799,45 +2633,7 @@ for tabKey, btn in pairs(tabButtons) do
 end
 selectTab(appState.selectedTab, false)
 
-local function refreshBoardSourceButton()
-	local labels = {Physical = "مصدر الرقعة: طاولة 3D", ScreenUI = "مصدر الرقعة: رقعة الواجهة", Auto = "مصدر الرقعة: تلقائي"}
-	uiRefs.boardSourceBtn.Text = labels[appState.boardSource] or labels.Physical
-	uiRefs.boardSourceBtn.BackgroundColor3 = appState.boardSource == "ScreenUI" and uiRefs.UI.blue or (appState.boardSource == "Auto" and uiRefs.UI.teal or uiRefs.UI.selected)
-end
-refreshBoardSourceButton()
-local function refreshPieceCalibrationButton()
-	local armed = env.__CAUIAllowOpeningCalibration == true
-	uiRefs.pieceCalibrationBtn.Text = armed and "تعلم صور القطع · مسلح للوضع الابتدائي" or "تعلم صور القطع · متوقف"
-	uiRefs.pieceCalibrationBtn.BackgroundColor3 = armed and uiRefs.UI.blue or uiRefs.UI.inactive
-end
-env.__CAUIPieceCalibrationRefresh = refreshPieceCalibrationButton
-refreshPieceCalibrationButton()
-onTap(uiRefs.pieceCalibrationBtn, function()
-	-- Idempotent arm action: repeated taps must never turn calibration back off.
-	-- Calibration disarms itself only after a verified 32-piece standard-start mapping.
-	local wasArmed = env.__CAUIAllowOpeningCalibration == true
-	env.__CAUIAllowOpeningCalibration = true
-	refreshPieceCalibrationButton()
-	uiRefs.connLabel.Text = wasArmed
-		and "تعلم صور القطع مسلح بالفعل. لا تضغط الزر مرة أخرى؛ اضغط «مسح وتحليل»."
-		or "تم تسليح تعلم صور القطع. اضغط «مسح وتحليل» مرة واحدة وانتظر نتيجة المعايرة."
-	uiRefs.connLabel.TextColor3 = uiRefs.COL.NEUTRAL
-end)
-onTap(uiRefs.boardSourceBtn, function()
-	cancelRun("تغيير مصدر الرقعة")
-	if appState.boardSource == "Physical" then appState.boardSource = "ScreenUI"
-	elseif appState.boardSource == "ScreenUI" then appState.boardSource = "Auto"
-	else appState.boardSource = "Physical" end
-	appState.tableChoice = nil
-	uiBoard.cacheAt = 0
-	refreshBoardSourceButton()
-	saveUIPrefs()
-	uiRefs.connLabel.Text = appState.boardSource == "ScreenUI" and "سيتم البحث داخل PlayerGui عن رقعة واجهة 8×8."
-		or (appState.boardSource == "Auto" and "سيجرب الطاولة ثلاثية الأبعاد أولاً ثم رقعة الواجهة." or "تم اختيار الطاولة ثلاثية الأبعاد.")
-	uiRefs.connLabel.TextColor3 = uiRefs.COL.NEUTRAL
-end)
-
-local function refreshCastleButtons() 
+local function refreshCastleButtons()
 	for _, key in ipairs({"K", "Q", "k", "q"}) do
 		local b = uiRefs.castleBtns[key]
 		b.Text = key .. (appState.castleTouched and (appState.castleOn[key] and " · ON" or " · OFF") or " · تلقائي")
@@ -4913,7 +2709,6 @@ local function setAlt(text) if not alive then return end; uiRefs.altLabel.Text =
 
 cancelRun = function(msg)
 	generation += 1
-	uiBoard.clearArrow()
 	busyGen = nil
 	if not alive then return end
 	safe("clear hints", function() highlightFolder:ClearAllChildren() end)
@@ -4928,8 +2723,6 @@ local function shutdown()
 	alive = false
 	generation += 1; busyGen = nil
 	for _, c in ipairs(myConns) do safe("disconnect", function() c:Disconnect() end) end
-	uiBoard.clearArrow()
-	if env.__CAUIPieceCalibrationRefresh == refreshPieceCalibrationButton then env.__CAUIPieceCalibrationRefresh = nil end
 	safe("destroy hints", function() highlightFolder:Destroy() end)
 	safe("destroy gui", function() screenGui:Destroy() end)
 end
@@ -4964,7 +2757,7 @@ local function evalDisplay(r)
 end
 
 local function boardChanged(tbl, sig0)
-	local nb = uiBoard.fullBoardScan(tbl)
+	local nb = fullBoardScan(tbl)
 	return (not nb) or boardSig(nb) ~= sig0
 end
 
@@ -5087,27 +2880,11 @@ local function doAnalysis(myGen, scanOnly, autoTriggered)
 	local tStart = tick()
 
 	local tbl, tnote, tcount = findActiveChessTable(appState.tableChoice)
-	if not tbl then
-		local sourceReason
-		if appState.boardSource == "ScreenUI" then
-			sourceReason = "Source=ScreenUI\n" .. uiBoard.report .. " | لم يتم العثور على شبكة واجهة مؤكدة."
-		elseif appState.boardSource == "Auto" then
-			sourceReason = "Source=Auto\nPhysical: " .. tostring(lastPhysicalDiscoveryReport)
-				.. "\nScreenUI: " .. tostring(uiBoard.report)
-		else
-			sourceReason = "Source=Physical\n" .. tostring(lastPhysicalDiscoveryReport)
-		end
-		lastReportText = sourceReason .. "\nلم يتم العثور على بنية رقعة متوافقة؛ لم تُرسل وضعية تخمينية للمحركات."
-		fail("لم أجد رقعة متوافقة مع مصدر القراءة المحدد. " .. sourceReason .. " | لم تُرسل وضعية تخمينية للمحركات.")
-		return
-	end
+	if not tbl then fail("لم أجد طاولة شطرنج (Workspace.ChessSystem)."); return end
+
 	local board, grid, serr, sig0 = stableScan(tbl)
 	if stale() then return end
-	if not board then
-		lastReportText = (serr or "تعذّر مسح الرقعة") .. "\n" .. lastDiscoveryReport
-		fail((serr or "تعذّر مسح الرقعة") .. " | " .. lastDiscoveryReport)
-		return
-	end
+	if not board then fail(serr); return end
 	uiRefs.boardLabel.Text = asciiBoard(board)
 	local wList, bList, wN, bN = pieceLists(board)
 	local rec = grid.orientRec
@@ -5116,7 +2893,6 @@ local function doAnalysis(myGen, scanOnly, autoTriggered)
 			"=== " .. VERSION_TAG .. " ===",
 			extra,
 			"Table: " .. tbl.Name .. " (" .. tostring(tnote) .. (tcount and (", " .. tostring(tcount) .. " valid tables") or "") .. ")",
-			(type(tbl) == "table" and tbl.__caUIBoard) and ("Board Source: Screen UI | ScreenGui=" .. tbl.screenGui.Name .. " | grid cells=" .. tostring(tbl.foundCells) .. " | checker=" .. tostring(tbl.checker)) or "Board Source: Physical 3D",
 			"Orientation: " .. rec.how .. " | confirmed=" .. tostring(rec.confirmed)
 				.. " | flipRows=" .. tostring(grid.flipRows) .. " flipCols=" .. tostring(grid.flipCols),
 			"Pieces: White " .. tostring(wN) .. " | Black " .. tostring(bN) .. " | flagged dead " .. tostring(grid.deadCount)
@@ -5151,7 +2927,7 @@ local function doAnalysis(myGen, scanOnly, autoTriggered)
 	end
 
 	local atStart = isStartPosition(board)
-	local tracked = updateHistoryTracker(tableStableKey(tbl), board, sig0)
+	local tracked = updateHistoryTracker(tbl.Name, board, sig0)
 
 	-- حقوق التبييت: يدوي > سجل تاريخي متتبع > مستحيل من مواقع القطع > UNKNOWN
 	local castle, castleSrc, castleUnknown, castlePossStr
@@ -5603,7 +3379,6 @@ local function runAnalysis(restart, scanOnly, autoTriggered)
 	local myGen = generation
 	busyGen = myGen
 	highlightFolder:ClearAllChildren()
-	uiBoard.clearArrow()
 	setWarn("")
 	setAlt("")
 	setResult("Waiting for Analysis\nجاري المسح...", uiRefs.COL.NEUTRAL)
@@ -5646,41 +3421,7 @@ onTap(uiRefs.stopBtn, function() cancelRun("أُوقف التحليل. اضغط 
 onTap(uiRefs.refreshBtn, function() runAnalysis(false, true) end)
 onTap(uiRefs.tableBtn, function()
 	cancelRun()
-	if appState.boardSource == "ScreenUI" or appState.boardSource == "Auto" then
-		local physical = (appState.boardSource == "Auto") and listChessTables(true) or {}
-		if #physical > 0 then
-			local list = physical
-			table.sort(list, function(x, y) return x.name < y.name end)
-			local nextIdx = 1
-			if appState.tableChoice ~= nil then
-				nextIdx = 0
-				for i, e in ipairs(list) do if e.id == appState.tableChoice or e.name == appState.tableChoice then nextIdx = i + 1 end end
-				if nextIdx == 0 then nextIdx = 1 end
-			end
-			if nextIdx <= #list then
-				appState.tableChoice = list[nextIdx].id
-				uiRefs.tableBtn.Text = "الطاولة · " .. list[nextIdx].name
-			else
-				appState.tableChoice = nil
-				uiRefs.tableBtn.Text = "الطاولة · تلقائي"
-			end
-			saveUIPrefs()
-			return
-		end
-		local board, why, count = uiBoard.active(nil, true)
-		if board then
-			appState.tableChoice = board.id
-			uiRefs.tableBtn.Text = "رقعة الواجهة · " .. board.screenGui.Name
-			setConn("تم تحديد " .. board.Name .. " (" .. tostring(count) .. " واجهة مرشحة)", uiRefs.COL.OK)
-		else
-			appState.tableChoice = nil
-			uiRefs.tableBtn.Text = "رقعة الواجهة · لم تُكتشف"
-			setConn(tostring(why) .. " | " .. tostring(uiBoard.report), uiRefs.COL.WARN)
-		end
-		saveUIPrefs()
-		return
-	end
-	local list = listChessTables(true)
+	local list = listChessTables()
 	if #list == 0 then
 		appState.tableChoice = nil
 		uiRefs.tableBtn.Text = "الطاولة · تلقائي (لم تُكتشف)"
@@ -5691,7 +3432,7 @@ onTap(uiRefs.tableBtn, function()
 	local nextIdx = 1
 	if appState.tableChoice ~= nil then
 		nextIdx = 0
-		for i, e in ipairs(list) do if e.id == appState.tableChoice or e.name == appState.tableChoice then nextIdx = i + 1 end end
+		for i, e in ipairs(list) do if e.name == appState.tableChoice then nextIdx = i + 1 end end
 		if nextIdx == 0 then nextIdx = 1 end
 	end
 	if appState.tableChoice ~= nil and nextIdx > #list then
@@ -5700,8 +3441,8 @@ onTap(uiRefs.tableBtn, function()
 		saveUIPrefs()
 		return
 	end
-	appState.tableChoice = list[nextIdx].id
-	uiRefs.tableBtn.Text = "الطاولة · " .. list[nextIdx].name
+	appState.tableChoice = list[nextIdx].name
+	uiRefs.tableBtn.Text = "الطاولة · " .. appState.tableChoice
 	saveUIPrefs()
 end)
 onTap(uiRefs.copyFenBtn, function()
@@ -5747,7 +3488,7 @@ end)
 
 local function currentRec()
 	local tbl = findActiveChessTable(appState.tableChoice)
-	return tbl and orientStore[tableStableKey(tbl)] or nil
+	return tbl and orientStore[tbl.Name] or nil
 end
 
 onTap(uiRefs.flipBtn, function()
@@ -5757,7 +3498,6 @@ onTap(uiRefs.flipBtn, function()
 	state = (state + 1) % 4
 	rec.userCols = (state % 2) == 1
 	rec.userRows = state >= 2
-	rec.userOrientationTouched = true
 	rec.confirmed = false
 	rec.how = "user-flipped (unconfirmed)"
 	local names = {"تلقائي", "الأعمدة", "الصفوف", "الصفوف + الأعمدة"}
@@ -5776,20 +3516,10 @@ end)
 
 onTap(uiRefs.copyBtn, function()
 	local clipFn = setclipboard or toclipboard or (Clipboard and Clipboard.set)
-	if clipFn then
-		pcall(function() listChessTables(true) end)
-		pcall(function() uiBoard.screenCandidates(true) end)
-		local combined = (lastReportText ~= "" and lastReportText or "No analysis report yet.")
-			.. "\n\n=== LIVE DISCOVERY DIAGNOSTICS ==="
-			.. "\nSelected source: " .. tostring(appState.boardSource or "unknown")
-			.. "\nPhysical: " .. tostring(lastPhysicalDiscoveryReport)
-			.. "\nScreenUI: " .. tostring(uiBoard.report)
-			.. "\nContainers and visible object inventory:\n" .. tostring(uiBoard.runtimeInventory())
-		local copied = safe("copy report", clipFn, combined)
-		if copied then
-			uiRefs.copyBtn.Text = "تم النسخ"
-			task.delay(1.5, function() if alive then uiRefs.copyBtn.Text = "نسخ التقرير" end end)
-		end
+	if clipFn and lastReportText ~= "" then
+		safe("copy report", clipFn, lastReportText)
+		uiRefs.copyBtn.Text = "تم النسخ"
+		task.delay(1.5, function() if alive then uiRefs.copyBtn.Text = "نسخ التقرير" end end)
 	end
 end)
 
@@ -5817,12 +3547,12 @@ task.spawn(function()
 					end
 					lastClock[side] = value
 				end
-				local board, grid = uiBoard.fullBoardScan(tbl)
+				local board, grid = fullBoardScan(tbl)
 				if board and grid and grid.collisions == 0 and #(grid.unknownOnBoard or {}) == 0
 					and grid.orientRec and grid.orientRec.confirmed then
 					local sig = boardSig(board)
-					if lastTableName ~= tableStableKey(tbl) then
-						lastTableName, lastStableSig = tableStableKey(tbl), nil
+					if lastTableName ~= tbl.Name then
+						lastTableName, lastStableSig = tbl.Name, nil
 						candidateSig, candidateCount, pendingSide = sig, 1, nil
 						candidateClockSide = activeClockSide
 					elseif sig == lastStableSig then
@@ -5833,7 +3563,7 @@ task.spawn(function()
 							local firstClockSide = candidateClockSide
 							lastStableSig = sig
 							candidateSig, candidateCount, candidateClockSide = nil, 0, nil
-							local tracked = updateHistoryTracker(tableStableKey(tbl), board, sig)
+							local tracked = updateHistoryTracker(tbl.Name, board, sig)
 							local shouldAnalyze = (appState.autoSide == "Auto")
 							if not shouldAnalyze then
 								if tracked and tracked.nextTurn then
@@ -5855,7 +3585,7 @@ task.spawn(function()
 						end
 					end
 					if pendingSide and pendingSide.sig == lastStableSig then
-						local trackedNow = historyStore[tableStableKey(tbl)]
+						local trackedNow = historyStore[tbl.Name]
 						local observedTurn = (trackedNow and trackedNow.nextTurn) or
 							((activeClockSide and tick() - activeClockAt <= 2.2) and activeClockSide or nil)
 						if observedTurn == appState.autoSide then
@@ -5883,4 +3613,3 @@ end)
 myConns[#myConns + 1] = screenGui.Destroying:Connect(function()
 	highlightFolder:ClearAllChildren()
 end)
-end -- UI/runtime scope
